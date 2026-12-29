@@ -373,8 +373,10 @@ final class SocketReentrancyTest: XCTestCase {
     func testAnUnansweredNamespaceIsLeftOnceItsAnswerArrives() {
         let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
         let engine = MockEngine()
+        engine.holdsCompletions = true
         manager.engine = engine
         let slow = manager.socket(forNamespace: "/slow")
+        func finishWrites() { queue.sync { engine.finishWrites() }; queue.sync {} }
         func receive(_ packet: String) { manager.parseEngineMessage(packet); queue.sync {} }
         func wire() -> [String] {
             defer { engine.sentPackets.removeAll() }
@@ -392,7 +394,7 @@ final class SocketReentrancyTest: XCTestCase {
             XCTAssertEqual(wire(), ["1/slow,"])
             XCTAssertEqual(slow.status, .disconnected)
         }
-        Thread.sleep(forTimeInterval: 0.2)
+        finishWrites()
         queue.sync {
             // Joined again as someone else: the first answer is not theirs.
             slow.connect(withPayload: ["token": "old"])
@@ -408,7 +410,7 @@ final class SocketReentrancyTest: XCTestCase {
             XCTAssertEqual(wire(), ["1/slow,"])
             XCTAssertEqual(slow.status, .connecting)
         }
-        Thread.sleep(forTimeInterval: 0.2)
+        finishWrites()
         queue.sync {
             XCTAssertEqual(wire(), [#"0/slow,{"token":"new"}"#])
         }
@@ -420,7 +422,12 @@ final class SocketReentrancyTest: XCTestCase {
             // Joined again as before: the answer on its way will do.
             slow.disconnect()
             slow.connect(); slow.disconnect(); slow.connect()
-            XCTAssertEqual(wire(), ["1/slow,", "0/slow,"])
+            XCTAssertEqual(wire(), ["1/slow,"])
+        }
+        finishWrites()
+        queue.sync {
+            slow.disconnect(); slow.connect()
+            XCTAssertEqual(wire(), ["0/slow,"])
         }
         receive(#"0/slow,{"sid":"d"}"#)
         queue.sync {
@@ -509,9 +516,11 @@ final class SocketReentrancyTest: XCTestCase {
     func testEventsOfAnAbandonedJoinDoNotReachTheNextSession() {
         let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
         let engine = MockEngine()
+        engine.holdsCompletions = true
         manager.engine = engine
         let slow = manager.socket(forNamespace: "/slow")
         var received = [String]()
+        func finishWrites() { queue.sync { engine.finishWrites() }; queue.sync {} }
         func receive(_ packet: String) { manager.parseEngineMessage(packet); queue.sync {} }
         queue.sync {
             manager.setTestStatus(.connected)
@@ -523,7 +532,7 @@ final class SocketReentrancyTest: XCTestCase {
         receive(#"0/slow,{"sid":"a"}"#)
         queue.sync { slow.connect() }
         receive(#"2/slow,["welcome","a"]"#)
-        Thread.sleep(forTimeInterval: 0.2)
+        finishWrites()
         receive(#"2/slow,["welcome","a"]"#)
         receive(#"0/slow,{"sid":"b"}"#)
         receive(#"2/slow,["welcome","b"]"#)
@@ -974,6 +983,42 @@ extension SocketReentrancyTest {
 }
 
 extension SocketReentrancyTest {
+    /// The server handles a DISCONNECT one turn after reading it, so a CONNECT
+    /// that arrives together with it ends the connection for every namespace.
+    /// The proxy delivers what the client sends within 150 ms in one piece.
+    func testLeavingAndJoiningAtOnceKeepsTheOtherNamespaces() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let proxy = try TestServerProcess.start(serverScript: "held-packets-proxy.mjs",
+                                                extraEnvironment: ["UPSTREAM_PORT": String(server.port)])
+        defer { proxy.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(proxy.port)")!,
+                                    config: [.handleQueue(queue), .reconnects(false), .forceWebsockets(true)])
+        let root = manager.defaultSocket, other = manager.socket(forNamespace: "/foo")
+        let settled = expectation(description: "joined four times or lost")
+        var joins = 0, lost = false
+        queue.sync {
+            root.on(clientEvent: .disconnect) { _, _ in
+                lost = true
+                settled.fulfill()
+            }
+            root.on(clientEvent: .connect) { _, _ in other.connect() }
+            other.on(clientEvent: .connect) { [unowned other] _, _ in
+                joins += 1
+                guard joins < 4 else { return settled.fulfill() }
+                other.disconnect()
+                other.connect()
+            }
+            root.connect()
+        }
+        wait(for: [settled], timeout: 15)
+        queue.sync {
+            XCTAssertFalse(lost, "the connection ended after join \(joins)")
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+
     /// Only locally supplied data can hold itself; it must fail, not loop.
     func testAnAsyncAckRefusesDataThatContainsItself() {
         let cycle = NSMutableArray()

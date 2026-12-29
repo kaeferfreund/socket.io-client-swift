@@ -114,9 +114,12 @@ changelog). Where this client still differs on purpose:
   answer into the next session, where the ID may belong to another event.
 - When the app leaves a namespace before its CONNECT is answered, that session is
   ended once the answer arrives. JS leaves it open on the server. A new CONNECT with
-  other credentials waits for that answer, at most for `connectTimeout`, and for a
-  short pause after the DISCONNECT. JS writes it at once, which can end the connection
-  or join with the earlier credentials.
+  other credentials waits for that answer, at most for `connectTimeout`. JS writes it
+  at once, which can end the connection or join with the earlier credentials.
+- A CONNECT waits until the server has read the DISCONNECT of the same namespace: over
+  WebSocket for the pong to a ping, over polling for the next request. With a custom
+  engine it waits for the write only. JS sends both at once; the server then often closes
+  the connection for all namespaces.
 - `SocketManager.disconnect()` leaves every namespace. A later `connect()` on one socket
   joins only that namespace; JS joins all that were active.
 - Events of a session the app has left are dropped. JS buffers them for the

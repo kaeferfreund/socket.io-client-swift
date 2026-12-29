@@ -140,6 +140,24 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
         enqueue(Batch(messages: [message], bytes: message.byteCount, completion: completion))
     }
 
+    /// An empty batch keeps the ping behind every message queued before it.
+    /// Without an answer nothing runs: the connection is ending, or the other
+    /// side ignores pings, and callers must have a time limit of their own.
+    internal func roundTrip(_ answered: @escaping () -> Void) {
+        assertQueue()
+        let attempt = generation
+        let queue = self.queue
+        sendBatch([]) { [weak self] result in
+            guard case .success = result else { return }
+            self?.connection?.ping { [weak self] error in
+                queue.socketAsync { [weak self] in
+                    guard error == nil, let self = self, self.generation == attempt, self.state == .open else { return }
+                    answered()
+                }
+            }
+        }
+    }
+
     private func enqueue(_ batch: Batch) {
         batches.append(batch)
         pendingBytes += batch.bytes

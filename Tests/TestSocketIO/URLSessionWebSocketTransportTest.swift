@@ -26,6 +26,7 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         var sent = [EngineWebSocketMessage]()
         var sends = [(Error?) -> Void]()
         var receives = [(Result<EngineWebSocketMessage, Error>) -> Void]()
+        var pings = [(Error?) -> Void]()
         var starts = 0
         var cancels = 0
         var closes = [Int]()
@@ -37,6 +38,7 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         func receive(completion: @escaping (Result<EngineWebSocketMessage, Error>) -> Void) {
             receives.append(completion)
         }
+        func ping(completion: @escaping (Error?) -> Void) { pings.append(completion) }
         // Deliberately retain outstanding callbacks to reproduce late callbacks.
         func close(code: Int, reason: Data?) { closes.append(code) }
         func cancel() { cancels += 1 }
@@ -130,6 +132,44 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         h.run { XCTAssertEqual(completions, ["A"]); XCTAssertEqual(c.sent, messages) }
         h.sendFinished(c)
         h.run { XCTAssertEqual(completions, ["A", "B"]); XCTAssertTrue(h.transport.isWritable) }
+    }
+
+    /// A finished write says nothing about the other side; only the pong does.
+    func testARoundTripEndsWithThePongAfterEveryEarlierMessage() {
+        let h = Harness()
+        let c = h.open()
+        var answers = 0
+        h.run {
+            h.transport.sendBatch([.text("1/foo,")]) { _ in }
+            h.transport.roundTrip { answers += 1 }
+            XCTAssertEqual(c.pings.count, 0)
+        }
+        h.sendFinished(c)
+        h.run {
+            XCTAssertEqual(c.pings.count, 1)
+            XCTAssertEqual(answers, 0)
+            c.pings[0](nil)
+        }
+        h.drain()
+        h.run { XCTAssertEqual(answers, 1) }
+    }
+
+    func testARoundTripThatFailsOrOutlivesItsConnectionDoesNotAnswer() {
+        let h = Harness()
+        let c = h.open()
+        h.run {
+            h.transport.roundTrip { XCTFail("no pong arrived") }
+            h.transport.roundTrip { XCTFail("the connection had ended") }
+            XCTAssertEqual(c.pings.count, 2)
+            c.pings[0](TestError.failed)
+        }
+        h.drain()
+        h.run { h.transport.abort() }
+        _ = h.open()
+        h.run { c.pings[1](nil) }
+        h.drain()
+        h.run { h.transport.abort(); h.transport.roundTrip { XCTFail("not open") } }
+        h.drain()
     }
 
     func testFailureMidBatchFailsAllBatchesExactlyOnceAndDoesNotReplay() {

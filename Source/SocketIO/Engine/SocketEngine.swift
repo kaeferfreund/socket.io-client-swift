@@ -854,6 +854,17 @@ open class SocketEngine: NSObject,
         }
     }
 
+    /// Runs `done` on the engine queue once the server has read what was written
+    /// so far. A write completion only says that the system took the data: it may
+    /// hold a small packet back and send it together with the next one.
+    /// Polling needs no answer here, its next request waits for the current one.
+    internal func whenServerHasRead(_ done: @escaping () -> Void) {
+        engineQueue.socketAsync {
+            guard let transport = self.webSocketTransport, self.wsConnected, !self.polling else { return done() }
+            transport.roundTrip(done)
+        }
+    }
+
     private func handleClose(_ reason: String) {
         // JS: engine.io-client maps the server's CLOSE packet to
         // "transport close" (engine.io v4 close packets carry no reason).

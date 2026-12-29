@@ -14,6 +14,8 @@ internal protocol EngineWebSocketTransport: AnyObject {
     func sendBatch(_ messages: [EngineWebSocketMessage], completion: @escaping (Result<Void, Error>) -> Void)
     /// Sends the closing message; the limits of the queue do not apply to it.
     func sendLast(_ message: EngineWebSocketMessage, completion: @escaping (Result<Void, Error>) -> Void)
+    /// Runs `answered` once the other side has read everything sent so far.
+    func roundTrip(_ answered: @escaping () -> Void)
     func close(code: Int, reason: Data?)
     func abort()
 }
@@ -21,6 +23,7 @@ internal protocol EngineWebSocketTransport: AnyObject {
 extension EngineWebSocketTransport {
     var sentMessageCount: UInt64 { 0 }
     var bytesInFlight: Int { 0 }
+    func roundTrip(_ answered: @escaping () -> Void) { answered() }
     func sendLast(_ message: EngineWebSocketMessage, completion: @escaping (Result<Void, Error>) -> Void) {
         sendBatch([message], completion: completion)
     }
@@ -84,8 +87,14 @@ internal protocol EngineWebSocketConnection: AnyObject {
     func receive(completion: @escaping (Result<EngineWebSocketMessage, Error>) -> Void)
     func close(code: Int, reason: Data?)
     func cancel()
+    /// `completion` receives nil when the pong arrives.
+    func ping(completion: @escaping (Error?) -> Void)
 }
 
 extension EngineWebSocketConnection {
     var closeDetails: (code: Int?, reason: Data?) { (nil, nil) }
+}
+
+extension EngineWebSocketConnection {
+    func ping(completion: @escaping (Error?) -> Void) { completion(nil) }
 }

@@ -70,6 +70,16 @@ final class MockEngine: NSObject, SocketEngineSpec {
                completion: (() -> ())?) {
         sentPackets.append((msg, data))
         onWrite?(msg, data)
-        completion?()
+        if holdsCompletions { heldCompletions.append(completion ?? {}) } else { completion?() }
+    }
+
+    /// While true, a write stays unfinished until `finishWrites()`.
+    var holdsCompletions = false
+    private var heldCompletions = [() -> Void]()
+
+    func finishWrites() {
+        let finished = heldCompletions
+        heldCompletions.removeAll()
+        finished.forEach { $0() }
     }
 }

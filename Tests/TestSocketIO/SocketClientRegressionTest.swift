@@ -161,6 +161,8 @@ final class SocketClientRegressionTest: XCTestCase {
         socket.on("news") { data, _ in received += data }
         queue.sync { socket.disconnect(); socket.connect() }
         manager.parseEngineMessage("2[\"news\",\"old\"]"); settle()
+        // The CONNECT waits until the DISCONNECT has been written.
+        settle()
         manager.parseEngineMessage("0{\"sid\":\"two\"}"); settle()
         manager.parseEngineMessage("2[\"news\",\"new\"]"); settle()
         XCTAssertEqual(received as? [String], ["new"])

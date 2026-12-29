@@ -128,7 +128,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
     /// A CONNECT the server has not answered yet.
     private struct PendingJoin {
-        /// `nil` while the server still has to end a session nobody wanted.
+        /// `nil` while the server still has to end the previous session.
         let packet: String?
         /// The app has left again, or joined with another request, so the answer
         /// opens a session nobody wants.
@@ -617,30 +617,33 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             if let next = pending.next { join(packet.nsp, with: next) }
             return
         }
-        endUnwantedSession(of: packet.nsp, thenJoinWith: pending.next)
+        // JS leaves this session open on the server.
+        endSession(of: packet.nsp, thenJoinWith: pending.next)
     }
 
-    /// Ends a session that JS would leave open on the server.
+    /// Leaves a namespace the server has confirmed.
     ///
     /// The server handles a DISCONNECT one turn after reading it. A CONNECT that
     /// it reads together with it still finds the old session and closes the whole
-    /// connection, so the next one follows after a short pause.
-    private func endUnwantedSession(of nsp: String, thenJoinWith next: String?) {
+    /// connection, so the next one waits until the server has read the DISCONNECT.
+    /// Other engines only report that it was written. JS sends both at once.
+    private func endSession(of nsp: String, thenJoinWith next: String? = nil) {
         leftSessions.insert(nsp)
         awaitAnswer(PendingJoin(packet: nil, abandoned: true, next: next), for: nsp)
         let attempt = connectionAttempt
-        engine?.send("1\(nsp),", withData: []) { [weak self, handleQueue] in
-            handleQueue.socketAsyncAfter(deadline: .now() + SocketManager.pauseBeforeRejoin) {
-                guard let self = self, self.connectionAttempt == attempt,
-                      let pending = self.pendingJoins[nsp], pending.packet == nil else { return }
-                pending.deadline?.cancel()
-                self.pendingJoins.removeValue(forKey: nsp)
-                if let next = pending.next { self.join(nsp, with: next) }
-            }
+        let rejoin: () -> Void = { [weak self] in
+            guard let self = self, self.connectionAttempt == attempt,
+                  let pending = self.pendingJoins[nsp], pending.packet == nil else { return }
+            pending.deadline?.cancel()
+            self.pendingJoins.removeValue(forKey: nsp)
+            if let next = pending.next { self.join(nsp, with: next) }
+        }
+        let native = engine as? SocketEngine
+        engine?.send("1\(nsp),", withData: []) { [weak native, handleQueue] in
+            guard let native = native else { return handleQueue.socketAsync(execute: rejoin) }
+            native.whenServerHasRead { handleQueue.socketAsync(execute: rejoin) }
         }
     }
-
-    private static let pauseBeforeRejoin = 0.05
 
     private func effectiveConnectPayload(for socket: SocketIOClient,
                                          explicitPayload payload: [String: Any]?) -> [String: Any]? {
@@ -743,8 +746,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // any other as a protocol violation and closes the whole connection. An
         // unanswered join is left when its answer arrives.
         if socket.status == .connected {
-            engine?.send("1\(socket.nsp),", withData: [])
-            leftSessions.insert(socket.nsp)
+            endSession(of: socket.nsp)
         } else { leavePendingJoin(of: socket.nsp) }
 
         socket.didDisconnect(reason: "io client disconnect")

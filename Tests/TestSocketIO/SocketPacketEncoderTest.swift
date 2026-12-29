@@ -98,7 +98,11 @@ final class SocketPacketEncoderTest: XCTestCase {
         XCTAssertEqual(try packet.encodedPacketString(), "1/woot,")
 
         let socket = manager.socket(forNamespace: "/woot")
-        manager.disconnectSocket(socket)
+        manager.handleQueue.sync { manager.disconnectSocket(socket) }
+        drain()
+        XCTAssertNil(engine.sentPackets.last, "the server knows no session to leave")
+        socket.setTestStatus(.connected)
+        manager.handleQueue.sync { manager.disconnectSocket(socket) }
         drain()
 
         XCTAssertEqual(engine.sentPackets.last?.0, "1/woot,")
@@ -509,7 +513,8 @@ extension SocketPacketEncoderTest {
         let values = try XCTUnwrap(try exact.normalize([Data()]) as? [Any])
         let packet = SocketPacket.packetFromEmit(values, id: -1, nsp: "/", ack: false)
         var wire = SocketEmitNormalizer(allowBinary: false, maximumNodes: 6)
-        XCTAssertNotNil(try wire.normalize(packet.data))
+        XCTAssertNotNil(try wire.normalize(try JSONSerialization.jsonObject(
+            with: Data(packet.encodedPacketString().dropFirst(3).utf8))))
 
         var shallow = SocketEmitNormalizer(allowBinary: true)
         XCTAssertNotNil(try shallow.normalize(Data(), depth: SocketPacket.maximumEmitNestingDepth - 1))

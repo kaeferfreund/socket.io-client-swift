@@ -169,12 +169,22 @@ public extension SocketParsable where Self: SocketManagerSpec & SocketDataBuffer
             return SocketPacket(type: type, id: id, nsp: namespace)
         }
         let payload = bytes[cursor...]
-        guard jsonNestingIsBounded(payload, maximum: limits.maximumNestingDepth) else {
+        // Quoted brackets and escaped quotes do not count.
+        guard let depth = SocketJSONNesting.depth(of: payload, maximum: limits.maximumNestingDepth) else {
             throw SocketParsableError.invalidDataArray
         }
         let object: Any
-        do { object = try JSONSerialization.jsonObject(with: Data(payload), options: .fragmentsAllowed) }
-        catch { throw SocketParsableError.invalidDataArray }
+        do { object = try SocketJSONNesting.decode(Data(payload), depth: depth) }
+        catch {
+            // `JSON.parse` accepts an escaped surrogate without its other half,
+            // which a JS server produces by cutting a string inside an emoji.
+            // Foundation refuses the document and a Swift String cannot hold it.
+            guard let repaired = SocketJSONSurrogates.replacingUnpaired(in: payload),
+                  let decoded = try? SocketJSONNesting.decode(repaired, depth: depth) else {
+                throw SocketParsableError.invalidDataArray
+            }
+            object = decoded
+        }
         let data: [Any]
         switch type {
         case .connect:
@@ -205,12 +215,6 @@ public extension SocketParsable where Self: SocketManagerSpec & SocketDataBuffer
             throw SocketParsableError.invalidPacket
         }
         return SocketPacket(type: type, data: data, id: id, nsp: namespace, placeholders: placeholders)
-    }
-
-    /// Reject excessive nesting before JSONSerialization can allocate a deeply
-    /// recursive object graph. Quoted brackets and escaped quotes do not count.
-    private func jsonNestingIsBounded(_ bytes: ArraySlice<UInt8>, maximum: Int) -> Bool {
-        SocketJSONNesting.isBounded(bytes, maximum: maximum)
     }
 
     /// Called when the engine has received a string that should be parsed into a socket.io packet.
@@ -271,14 +275,60 @@ public extension SocketParsable where Self: SocketManagerSpec & SocketDataBuffer
     }
 }
 
-/// Bounded bracket scan run before `JSONSerialization`, whose recursion depth
-/// is otherwise only limited by the stack.
+/// Replaces `\ud83d`-style escapes that have no counterpart with `\ufffd`, the
+/// character any UTF-8 encoder substitutes for them.
+internal enum SocketJSONSurrogates {
+    /// `nil` when the document contains no such escape.
+    static func replacingUnpaired(in json: ArraySlice<UInt8>) -> Data? {
+        var bytes = Array(json)
+        var replaced = false
+        /// The code unit of a `\uXXXX` escape starting at `index`.
+        func codeUnit(at index: Int) -> UInt16? {
+            guard index + 6 <= bytes.count, bytes[index] == 92, bytes[index + 1] == 117 else { return nil }
+            var value: UInt16 = 0
+            for byte in bytes[(index + 2)..<(index + 6)] {
+                switch byte {
+                case 48...57: value = value << 4 | UInt16(byte - 48)
+                case 65...70: value = value << 4 | UInt16(byte - 55)
+                case 97...102: value = value << 4 | UInt16(byte - 87)
+                default: return nil
+                }
+            }
+            return value
+        }
+        var index = 0
+        while index < bytes.count {
+            // A backslash only occurs inside strings and always starts an escape.
+            guard bytes[index] == 92 else { index += 1; continue }
+            guard let unit = codeUnit(at: index) else { index += 2; continue }
+            if (0xD800...0xDBFF).contains(unit), let next = codeUnit(at: index + 6), (0xDC00...0xDFFF).contains(next) {
+                index += 12
+                continue
+            }
+            if (0xD800...0xDFFF).contains(unit) {
+                bytes.replaceSubrange((index + 2)..<(index + 6), with: Array("fffd".utf8))
+                replaced = true
+            }
+            index += 6
+        }
+        return replaced ? Data(bytes) : nil
+    }
+}
+
+/// Decodes JSON a server sent. `JSONSerialization` recurses, and how deep is up
+/// to the server, so the nesting is measured first.
 internal enum SocketJSONNesting {
     /// The parser's default `maximumNestingDepth`.
     static let defaultMaximum = 512
+    /// What the 512 KB stack of a dispatch worker thread holds with ease;
+    /// Foundation overflows it at about 400 levels.
+    private static let maximumOnCallingThread = 64
 
-    static func isBounded<Bytes: Sequence>(_ bytes: Bytes, maximum: Int) -> Bool where Bytes.Element == UInt8 {
+    /// The deepest nesting, or `nil` when it exceeds `maximum` or the brackets
+    /// do not match.
+    static func depth<Bytes: Sequence>(of bytes: Bytes, maximum: Int) -> Int? where Bytes.Element == UInt8 {
         var depth = 0
+        var deepest = 0
         var quoted = false
         var escaped = false
         for byte in bytes {
@@ -289,12 +339,32 @@ internal enum SocketJSONNesting {
             } else if byte == 34 { quoted = true }
             else if byte == 91 || byte == 123 {
                 depth += 1
-                if depth > maximum { return false }
+                if depth > deepest { deepest = depth }
+                if depth > maximum { return nil }
             } else if byte == 93 || byte == 125 {
                 depth -= 1
-                if depth < 0 { return false }
+                if depth < 0 { return nil }
             }
         }
-        return depth == 0 && !quoted
+        return depth == 0 && !quoted ? deepest : nil
+    }
+
+    static func decode(_ json: Data, depth: Int) throws -> Any {
+        guard depth > maximumOnCallingThread else {
+            return try JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed)
+        }
+        // Rare enough to pay for a thread with room for every permitted depth.
+        nonisolated(unsafe) var result: Result<Any, Error>?
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            result = Result { try JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed) }
+            done.signal()
+        }
+        thread.stackSize = 8 << 20
+        thread.qualityOfService = Thread.current.qualityOfService
+        thread.start()
+        done.wait()
+        guard let result = result else { throw SocketParsableError.invalidDataArray }
+        return try result.get()
     }
 }

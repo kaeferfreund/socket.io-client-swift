@@ -70,6 +70,17 @@ final class MockEngine: NSObject, SocketEngineSpec {
                completion: (() -> ())?) {
         sentPackets.append((msg, data))
         onWrite?(msg, data)
-        completion?()
+        if holdsCompletions { heldCompletions.append(completion ?? {}) } else { completion?() }
+    }
+
+    /// While true, a write stays unfinished until `finishWrites()`.
+    var holdsCompletions = false
+    private var heldCompletions = [() -> Void]()
+
+    /// Finishes the oldest `count` writes.
+    func finishWrites(_ count: Int = .max) {
+        let finished = heldCompletions.prefix(count)
+        heldCompletions.removeFirst(finished.count)
+        finished.forEach { $0() }
     }
 }

@@ -73,4 +73,23 @@ final class SocketMaxPayloadE2ETest: XCTestCase {
 
         wait(for: [acked], timeout: 10)
     }
+
+    /// The limit counts the decompressed body, while it is still arriving. The
+    /// server would keep this one open for 30 seconds.
+    func testACompressedPollingBodyIsMeasuredAfterDecompression() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!, config: [
+            .reconnects(false), .forcePolling(true), .path("/admin/endless/"),
+            .extraHeaders(["X-Admin-Secret": server.secret]),
+            .bufferLimits(SocketBufferLimits(maximumPollingResponseBytes: 256 * 1024))
+        ])
+        defer { manager.disconnect() }
+        let refused = expectation(description: "refused")
+        manager.defaultSocket.on(clientEvent: .connectError) { data, _ in
+            if "\(data)".contains("pollingResponse limit exceeded") { refused.fulfill() }
+        }
+        manager.defaultSocket.connect()
+        wait(for: [refused], timeout: 5)
+    }
 }

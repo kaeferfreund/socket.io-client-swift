@@ -26,6 +26,7 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         var sent = [EngineWebSocketMessage]()
         var sends = [(Error?) -> Void]()
         var receives = [(Result<EngineWebSocketMessage, Error>) -> Void]()
+        var pings = [(Error?) -> Void]()
         var starts = 0
         var cancels = 0
         var closes = [Int]()
@@ -37,6 +38,7 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         func receive(completion: @escaping (Result<EngineWebSocketMessage, Error>) -> Void) {
             receives.append(completion)
         }
+        func ping(completion: @escaping (Error?) -> Void) { pings.append(completion) }
         // Deliberately retain outstanding callbacks to reproduce late callbacks.
         func close(code: Int, reason: Data?) { closes.append(code) }
         func cancel() { cancels += 1 }
@@ -130,6 +132,75 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         h.run { XCTAssertEqual(completions, ["A"]); XCTAssertEqual(c.sent, messages) }
         h.sendFinished(c)
         h.run { XCTAssertEqual(completions, ["A", "B"]); XCTAssertTrue(h.transport.isWritable) }
+    }
+
+    /// A finished write says nothing about the other side; only the pong does.
+    func testARoundTripEndsWithThePongAfterEveryEarlierMessage() {
+        let h = Harness()
+        let c = h.open()
+        var answers = 0
+        h.run {
+            h.transport.sendBatch([.text("1/foo,")]) { _ in }
+            h.transport.roundTrip { answers += 1 }
+            XCTAssertEqual(c.pings.count, 0)
+        }
+        h.sendFinished(c)
+        h.run {
+            XCTAssertEqual(c.pings.count, 1)
+            XCTAssertEqual(answers, 0)
+            c.pings[0](nil)
+        }
+        h.drain()
+        h.run { XCTAssertEqual(answers, 1) }
+    }
+
+    func testARoundTripThatFailsOrOutlivesItsConnectionDoesNotAnswer() {
+        let h = Harness()
+        let c = h.open()
+        h.run {
+            h.transport.roundTrip { XCTFail("no pong arrived") }
+            h.transport.roundTrip { XCTFail("the connection had ended") }
+            XCTAssertEqual(c.pings.count, 2)
+            c.pings[0](TestError.failed)
+        }
+        h.drain()
+        h.run { h.transport.abort() }
+        _ = h.open()
+        h.run { c.pings[1](nil) }
+        h.drain()
+        h.run { h.transport.abort(); h.transport.roundTrip { XCTFail("not open") } }
+        h.drain()
+    }
+
+    func testARoundTripNeitherUsesNorNeedsTheCapacityOfTheQueue() {
+        let h = Harness(batches: 1)
+        let c = h.open()
+        var results = [Bool]()
+        func send() {
+            h.transport.sendBatch([.text("event")]) { result in
+                if case .success = result { results.append(true) } else { results.append(false) }
+            }
+        }
+        h.run {
+            send()
+            h.transport.roundTrip {}
+        }
+        h.sendFinished(c)
+        h.run {
+            XCTAssertEqual(c.pings.count, 1, "the queue was full")
+            send()
+            h.transport.roundTrip {}
+            send()
+            XCTAssertEqual(results, [true, false])
+        }
+        h.sendFinished(c)
+        h.run {
+            // The message ahead has left, the round trip has as well.
+            send()
+            XCTAssertEqual(results, [true, false, true])
+        }
+        h.sendFinished(c)
+        h.run { XCTAssertEqual(results, [true, false, true, true]) }
     }
 
     func testFailureMidBatchFailsAllBatchesExactlyOnceAndDoesNotReplay() {
@@ -440,5 +511,61 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         queue.sync {}
         XCTAssertNil(weakTransport)
         queue.sync { XCTAssertEqual(c.cancels, 1); XCTAssertEqual(completions, 1) }
+    }
+}
+
+extension URLSessionWebSocketTransportTest {
+    func testAGracefulCloseIsNotSubjectToTheQueueLimits() {
+        let url = URL(string: "https://localhost")!
+        let manager = SocketManager(socketURL: url)
+        let engine = SocketEngine(client: manager,url:url,config:[.forceWebsockets(true)])
+        let q = engine.engineQueue
+        let conn = Connection()
+        let transport = URLSessionWebSocketTransport(queue:q,maximumPendingBatches:1) { conn }
+        engine.webSocketTransportFactory = { _ in transport }
+        engine.connect()
+        q.sync { conn.onEvent?(.opened(protocol:nil)) }
+        q.sync { conn.receives.removeFirst()(.success(.text(#"0{"sid":"a","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#))) }
+        q.sync {}
+        engine.write(String(repeating:"x",count:1_000_000), withType:.message, withData:[])
+        q.sync {
+            XCTAssertEqual(transport.bytesInFlight, 1_000_001)
+            XCTAssertEqual(conn.cancels, 0)
+        }
+        engine.disconnect(reason:"io client disconnect")
+        q.sync {
+            XCTAssertEqual(conn.cancels, 0)
+            XCTAssertEqual(transport.bytesInFlight, 1_000_001)
+        }
+    }
+}
+
+extension URLSessionWebSocketTransportTest {
+    func testALargeMessageGivesNoExtraTimeToTheOnesBehindIt() {
+        let url = URL(string: "https://localhost")!
+        let manager = SocketManager(socketURL: url)
+        let engine = SocketEngine(client: manager,url:url,config:[.forceWebsockets(true)])
+        let q = engine.engineQueue
+        let conn = Connection()
+        let transport = URLSessionWebSocketTransport(queue:q) { conn }
+        engine.webSocketTransportFactory = { _ in transport }
+        engine.connect()
+        q.sync { conn.onEvent?(.opened(protocol:nil)) }
+        q.sync { conn.receives.removeFirst()(.success(.text(#"0{"sid":"a","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#))) }
+        q.sync { engine.retirementDeadline = 0.02 }
+        engine.write(String(repeating:"x",count:16_384), withType:.message, withData:[])
+        q.sync {
+            XCTAssertEqual(transport.bytesInFlight, 16_385)
+            XCTAssertEqual(conn.cancels, 0)
+        }
+        engine.disconnect(reason:"io client disconnect")
+        q.sync { conn.sends.removeFirst()(nil) }
+        q.sync { XCTAssertEqual(transport.bytesInFlight, 1) }
+        usleep(250_000)
+        q.sync {
+            XCTAssertEqual(conn.cancels, 1)
+            XCTAssertEqual(transport.bytesInFlight,0)
+            transport.abort()
+        }
     }
 }

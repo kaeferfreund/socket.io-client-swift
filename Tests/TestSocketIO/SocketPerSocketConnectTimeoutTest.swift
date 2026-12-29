@@ -82,13 +82,13 @@ final class SocketPerSocketConnectTimeoutTest: XCTestCase {
             XCTAssertEqual(error as? SocketAckError, .disconnected)
             events.append("ack")
         }, timeout: 10)
-        socket.timeout(after: 10).emit("buffered", ack: { _, _ in
-            XCTFail("an unsent packet must keep its acknowledgement")
-        })
+        var bufferedAcks = 0
+        socket.timeout(after: 10).emit("buffered", ack: { _, _ in bufferedAcks += 1 })
 
         letTimerDeadlinePass()
 
         XCTAssertEqual(events, ["disconnect", "ack", "timeout"])
+        XCTAssertEqual(bufferedAcks, 0, "an unsent packet must keep its acknowledgement")
         XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [0])
         XCTAssertEqual(socket.testRetainedBuffers.sendPackets, 1)
     }
@@ -136,8 +136,8 @@ final class SocketPerSocketConnectTimeoutTest: XCTestCase {
         XCTAssertEqual(socket.sid, "replacement")
         XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [0])
         let packets = (manager.engine as! MockEngine).sentPackets.map { $0.0 }
-        XCTAssertEqual(Array(packets.prefix(3)), ["0/,", "1/,", "0/,"],
-                       "the old namespace must leave before the replacement joins")
+        XCTAssertEqual(packets.filter { !$0.hasPrefix("2") }, ["0/,"],
+                       "the unanswered CONNECT serves the same request; a DISCONNECT would end the connection")
         socket.handleAck(0, data: ["ok"])
         XCTAssertEqual(replies, 1)
     }

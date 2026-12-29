@@ -96,3 +96,44 @@ in `SocketParserOptions`. A Thread Sanitizer run and a
 `-strict-concurrency=complete` warning ratchet are now CI jobs, and fixture
 dependencies are pinned with a committed lockfile; device and simulator
 validation remains an open gate.
+
+The full review of 2026-12-29 closed further lifecycle differences (see the
+changelog). Where this client still differs on purpose:
+
+- A socket whose outgoing listener disconnects while the send buffer is flushed
+  gets no `connect` after its `disconnect`. JS emits both, in that order.
+- A packet whose outgoing listener ends the session is not sent. JS writes it behind
+  the DISCONNECT, or behind the CONNECT of the next session. The retry queue sends its
+  packet again in the next session, like any other without an acknowledgement.
+- A packet of the retry queue that was sent in the current session, by a listener
+  that ran just before CONNECT was handled completely, is not sent again. JS sends
+  it twice.
+- `once` handlers run once even when the same event is dispatched from inside a
+  handler.
+- An acknowledgement is bound to the session its event came from. JS sends a late
+  answer into the next session, where the ID may belong to another event.
+- When the app leaves a namespace before its CONNECT is answered, that session is
+  ended once the answer arrives. JS leaves it open on the server. A new CONNECT with
+  other credentials waits for that answer, at most for `connectTimeout`. JS writes it
+  at once, which can end the connection or join with the earlier credentials.
+- After that time an answer may belong to either CONNECT. The client uses none of them
+  and opens a new connection for all namespaces, on which it sends only the latest
+  CONNECT. JS uses the first answer. After that the namespace waits for its answers
+  without a limit until one is used, so this does not repeat. When the server has accepted
+  the same request twice, the next join after leaving also opens a new connection, because a
+  DISCONNECT ends only one of the two sessions. Set a longer
+  `connectTimeout` for a server that needs more time to authenticate; with
+  `.infinity` namespaces use 20 seconds.
+- A CONNECT waits until the server has read the DISCONNECT of the same namespace: over
+  WebSocket for the pong to a ping, over polling for the next request. With a custom
+  engine it waits for the write only. Without a pong it follows after `connectTimeout`
+  (20 seconds without one). JS sends both at once; the server then often closes
+  the connection for all namespaces.
+- `SocketManager.disconnect()` leaves every namespace. A later `connect()` on one socket
+  joins only that namespace; JS joins all that were active.
+- Events of a session the app has left are dropped. JS buffers them for the
+  session joined next on the same connection.
+- A graceful close gives up after 30 seconds without any progress, or later while a
+  single WebSocket message is larger than about 480 KB. JS waits without a limit.
+- Escaped unpaired surrogates are decoded as U+FFFD, because a Swift `String`
+  cannot hold them.

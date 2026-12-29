@@ -482,7 +482,9 @@ final class JSParityE2ETest: XCTestCase {
             disconnected.fulfill()
         }
         wait(for: [disconnected], timeout: 5)
-        XCTAssertEqual(recorded.createdPackets, ["0", "0/foo,", "1", "1/foo,"])
+        // `/foo` is still unanswered: JS `disconnect()` sends nothing for it, and
+        // the server would close the connection for a premature DISCONNECT.
+        XCTAssertEqual(recorded.createdPackets, ["0", "0/foo,", "1"])
     }
 
     // MARK: socket.ts — "should have an accessible socket id equal to the server-side socket id (custom namespace)"

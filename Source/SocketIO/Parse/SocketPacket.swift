@@ -60,6 +60,8 @@ public struct SocketPacket : CustomStringConvertible {
     }
 
     private let placeholders: Int
+    /// The payload of an outgoing packet, written together with its attachments.
+    private var encodedPayload: String?
     internal private(set) var receivedBinaryBytes = 0
     internal private(set) var reconstructionFailed = false
 
@@ -116,8 +118,9 @@ public struct SocketPacket : CustomStringConvertible {
 
     /// Adds one complete attachment without trusting unvalidated placeholder indices.
     mutating func addData(_ data: Data) -> Bool {
+        // The payload does not change between attachments, so it is checked once.
         guard !reconstructionFailed, placeholders > 0, binary.count < placeholders,
-              Self.validPlaceholders(in: self.data, count: placeholders) else {
+              !binary.isEmpty || Self.validPlaceholders(in: self.data, count: placeholders) else {
             reconstructionFailed = true
             binary.removeAll()
             return false
@@ -172,6 +175,7 @@ public struct SocketPacket : CustomStringConvertible {
     /// array. Swift stores both shapes in `data`, so the single-value types
     /// encode `data.first` as a JSON fragment.
     private func payloadJSON() throws -> String? {
+        if let encodedPayload = encodedPayload { return encodedPayload }
         guard type.carriesArgumentArray else {
             guard let first = data.first else { return nil }
 
@@ -181,40 +185,17 @@ public struct SocketPacket : CustomStringConvertible {
         return try SocketPacket.jsonString(from: data, fragmentsAllowed: false)
     }
 
-    /// `JSONSerialization` raises an uncatchable Objective-C exception for an
-    /// invalid object graph, so validity is checked before encoding.
-    ///
-    /// Keys are sorted. JS preserves object insertion order, which a Swift
-    /// `Dictionary` does not have at all, so the choice is between an arbitrary
-    /// order and a reproducible one; JSON object order carries no meaning, and a
-    /// reproducible encoder is what makes the wire strings testable and the
-    /// encoder differential deterministic.
+    /// The wire JSON of a value that has not been validated yet: hand-built
+    /// packets and CONNECT payloads.
     static func jsonString(from value: Any, fragmentsAllowed: Bool) throws -> String {
-        // This entry also serves hand-built packets and CONNECT auth payloads.
-        // Never pass an uninspected Foundation graph into JSONSerialization.
         var normalizer = SocketEmitNormalizer(allowBinary: false)
         let normalized = try normalizer.normalize(value)
-        guard JSONSerialization.isValidJSONObject(fragmentsAllowed ? [normalized] : normalized) else {
+        guard fragmentsAllowed || normalized is [Any] || normalized is [String: Any] else {
             throw SocketPacketError.unserializablePayload(String(describing: Swift.type(of: value)))
         }
-
-        var options: JSONSerialization.WritingOptions = [.sortedKeys]
-        if fragmentsAllowed {
-            options.insert(.fragmentsAllowed)
-        }
-
-        let json: Data
-        do {
-            json = try JSONSerialization.data(withJSONObject: normalized, options: options)
-        } catch {
-            throw SocketPacketError.unserializablePayload(error.localizedDescription)
-        }
-
-        guard let string = String(data: json, encoding: .utf8) else {
-            throw SocketPacketError.unserializablePayload("the encoded payload is not valid UTF-8")
-        }
-
-        return string
+        var writer = SocketJSONWriter()
+        try writer.write(normalized)
+        return String(decoding: writer.output, as: UTF8.self)
     }
 
     private func createHeaderString() -> String {
@@ -227,33 +208,63 @@ public struct SocketPacket : CustomStringConvertible {
         return nspString + (id != -1 ? String(id) : "")
     }
 
-    // Called when we have all the binary data for a packet
-    // calls _fillInPlaceholders, which replaces placeholders with the
-    // corresponding binary
+    /// Puts the received attachments in place of their markers.
+    ///
+    /// Keeps its own stack: the server decides how deep a payload is nested, and
+    /// a dispatch worker thread runs out of stack long before the parser's limit.
     private mutating func fillInPlaceholders() {
-        data = data.map(_fillInPlaceholders)
+        let attachments = binary
+        data = SocketJSONTree.copy(data) { value, _ in
+            guard let dictionary = value as? JSON,
+                  let marker = dictionary["_placeholder"] as? NSNumber,
+                  CFGetTypeID(marker) == CFBooleanGetTypeID(), marker.boolValue,
+                  let index = Self.placeholderIndex(dictionary["num"], count: attachments.count) else { return nil }
+            return attachments[index]
+        }
+    }
+}
+
+/// Copies nested arrays and dictionaries.
+internal enum SocketJSONTree {
+    private struct Frame {
+        var pending: [Any]
+        /// Empty for an array.
+        let keys: [String]
+        let isArray: Bool
+        var next = 0
     }
 
-    // Helper method that looks for placeholders
-    // If object is a collection it will recurse
-    // Returns the object if it is not a placeholder or the corresponding
-    // binary data
-    private func _fillInPlaceholders(_ object: Any) -> Any {
-        switch object {
-        case let dict as JSON:
-            if let marker = dict["_placeholder"] as? NSNumber,
-               CFGetTypeID(marker) == CFBooleanGetTypeID(), marker.boolValue,
-               let index = Self.placeholderIndex(dict["num"], count: binary.count) {
-                return binary[index]
-            } else {
-                return dict.reduce(into: JSON(), {cur, keyValue in
-                    cur[keyValue.0] = _fillInPlaceholders(keyValue.1)
-                })
+    /// Returns new containers with the values of `items`. `replace` sees every
+    /// value first; `nil` keeps a scalar and goes through a container.
+    ///
+    /// Keeps its own stack: the server decides how deep a payload is nested, and
+    /// a dispatch worker thread runs out of stack long before the parser's limit.
+    /// It is also told how deep the value is nested, because locally supplied
+    /// containers can hold themselves.
+    static func copy(_ items: [Any], replacing replace: (Any, Int) throws -> Any?) rethrows -> [Any] {
+        var stack = [Frame(pending: items, keys: [], isArray: true)]
+        while true {
+            let top = stack.count - 1, position = stack[top].next
+            guard position < stack[top].pending.count else {
+                let frame = stack.removeLast()
+                guard top > 0 else { return frame.pending }
+                stack[top - 1].pending[stack[top - 1].next] = frame.isArray
+                    ? frame.pending : [String: Any](uniqueKeysWithValues: zip(frame.keys, frame.pending))
+                stack[top - 1].next += 1
+                continue
             }
-        case let arr as [Any]:
-            return arr.map(_fillInPlaceholders)
-        default:
-            return object
+            let value = stack[top].pending[position]
+            if let replacement = try replace(value, stack.count) {
+                stack[top].pending[position] = replacement
+                stack[top].next += 1
+            } else if let dictionary = value as? [String: Any] {
+                // Replaced by its copy once that is complete.
+                stack.append(Frame(pending: Array(dictionary.values), keys: Array(dictionary.keys), isArray: false))
+            } else if let array = value as? [Any] {
+                stack.append(Frame(pending: array, keys: [], isArray: true))
+            } else {
+                stack[top].next += 1
+            }
         }
     }
 }
@@ -337,7 +348,7 @@ public enum SocketPacketError : Error, LocalizedError, CustomStringConvertible {
     /// Escaped JSON plus binary attachment allowance exceeds the payload budget.
     case payloadTooLarge(limit: Int)
 
-    /// `JSONSerialization` rejected the payload after normalization.
+    /// The payload could not be written as JSON.
     case unserializablePayload(String)
 
     // MARK: Properties
@@ -429,57 +440,34 @@ extension SocketPacket {
         return normalized
     }
 
-    static func packetFromEmit(_ items: [Any], id: Int, nsp: String, ack: Bool, checkForBinary: Bool = true) -> SocketPacket {
-        if checkForBinary {
-            let (parsedData, binary) = deconstructData(items)
-
-            return SocketPacket(type: findType(binary.count, ack: ack), data: parsedData, id: id, nsp: nsp,
-                                binary: binary)
-        } else {
+    /// An outgoing EVENT or ACK, written in one pass: `binary` holds the
+    /// attachments its payload refers to.
+    ///
+    /// - parameter normalized: `items` come from `jsonSafeEmitData`.
+    static func packetFromEmit(_ items: [Any], id: Int, nsp: String, ack: Bool, checkForBinary: Bool = true,
+                               normalized: Bool = false) -> SocketPacket {
+        var writer = SocketJSONWriter()
+        do {
+            try writer.write(normalized ? items : try jsonSafeEmitData(items, allowBinary: checkForBinary))
+        } catch {
+            // `encodedPacketString()` reports what is wrong with the payload.
             return SocketPacket(type: findType(0, ack: ack), data: items, id: id, nsp: nsp)
         }
+        var packet = SocketPacket(type: findType(writer.attachments.count, ack: ack), data: items, id: id, nsp: nsp,
+                                  binary: writer.attachments)
+        packet.encodedPayload = String(decoding: writer.output, as: UTF8.self)
+        return packet
     }
 }
-
-private extension SocketPacket {
-    // Recursive function that looks for NSData in collections
-    static func shred(_ data: Any, binary: inout [Data]) -> Any {
-        let placeholder = ["_placeholder": true, "num": binary.count] as JSON
-
-        switch data {
-        case let bin as Data:
-            binary.append(bin)
-
-            return placeholder
-        case let arr as [Any]:
-            return arr.map({shred($0, binary: &binary)})
-        case let dict as JSON:
-            // Sorted traversal so attachment numbering is reproducible. JS
-            // `deconstructPacket` walks a JS object in insertion order, which a
-            // Swift `Dictionary` does not have; without an order the same
-            // payload could number its attachments differently on every emit.
-            return dict.keys.sorted().reduce(into: JSON(), {cur, key in
-                cur[key] = shred(dict[key]!, binary: &binary)
-            })
-        default:
-            return data
-        }
-    }
-
-    // Removes binary data from emit data
-    // Returns a type containing the de-binaryed data and the binary
-    static func deconstructData(_ data: [Any]) -> ([Any], [Data]) {
-        var binary = [Data]()
-
-        return (data.map({ shred($0, binary: &binary) }), binary)
-    }
-}
-
 
 /// Per-encoding traversal state. Foundation containers are visited by identity
 /// through CoreFoundation, never by recursively bridging them to Swift values.
 /// Only ancestors are retained in `ancestors`, so shared acyclic subgraphs are
 /// legal. Counts include repeated occurrences (and object keys), not identities.
+///
+/// The traversal keeps its own stack: a payload within the nesting limit must
+/// not depend on the stack size of the thread it is emitted on. Use one
+/// normalizer per payload.
 internal struct SocketEmitNormalizer {
     private let maximumNodes: Int
     private let maximumBytes: Int
@@ -498,6 +486,184 @@ internal struct SocketEmitNormalizer {
         self.bytesLeft = max(0, maximumBytes)
     }
 
+    // MARK: Traversal
+
+    private enum Source {
+        case array([Any])
+        case dictionary([String: Any])
+        case foundationArray(NSArray)
+        case foundationDictionary(NSDictionary, keys: [UnsafeRawPointer?], values: [UnsafeRawPointer?])
+    }
+
+    /// A container whose children are being visited.
+    private struct Frame {
+        let source: Source
+        let count: Int
+        let isArray: Bool
+        var next = 0
+        var position: Dictionary<String, Any>.Index?
+        var identity: ObjectIdentifier?
+        var items = [Any]()
+        var entries = [String: Any]()
+        var key = ""
+    }
+
+    /// Locates the child being visited. Only built for an error. Keys may be
+    /// unbounded, so a dictionary entry is given by its position.
+    private static func path(_ root: String, _ stack: ArraySlice<Frame>) -> String {
+        stack.reduce(root) { $0 + ($1.isArray ? "[\($1.next - 1)]" : ".value[\($1.next - 1)]") }
+    }
+
+    mutating func normalize(_ value: Any, depth: Int = -1, path root: String = "payload") throws -> Any {
+        var stack = [Frame]()
+        var finished = try visit(value, depth: depth, root: root, stack: &stack)
+        while true {
+            if let value = finished {
+                guard let top = stack.indices.last else { return value }
+                if stack[top].isArray { stack[top].items.append(value) }
+                else { stack[top].entries[stack[top].key] = value }
+            }
+            let top = stack.count - 1
+            guard stack[top].next < stack[top].count else {
+                let frame = stack.removeLast()
+                if let identity = frame.identity { ancestors.remove(identity) }
+                finished = frame.isArray ? frame.items : frame.entries
+                continue
+            }
+            let child = try nextChild(in: &stack, root: root)
+            finished = try visit(child, depth: depth + stack.count, root: root, stack: &stack)
+        }
+    }
+
+    /// Advances the innermost container. A key is charged before its value.
+    private mutating func nextChild(in stack: inout [Frame], root: String) throws -> Any {
+        let top = stack.count - 1
+        let index = stack[top].next
+        stack[top].next = index + 1
+        switch stack[top].source {
+        case .array(let items):
+            return items[index]
+        case .dictionary(let dictionary):
+            let position = stack[top].position ?? dictionary.startIndex
+            stack[top].position = dictionary.index(after: position)
+            let entry = dictionary[position]
+            try consumeNode()
+            stack[top].key = try string(entry.key)
+            try consumeBytes(1) // colon
+            return entry.value
+        case .foundationArray(let array):
+            guard let pointer = CFArrayGetValueAtIndex(unsafeBitCast(array, to: CFArray.self), index) else {
+                throw SocketPacketError.unserializablePayload("null Foundation array entry")
+            }
+            return Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
+        case .foundationDictionary(_, let keys, let values):
+            guard let keyPointer = keys[index], let valuePointer = values[index],
+                  let key = Unmanaged<AnyObject>.fromOpaque(keyPointer).takeUnretainedValue() as? NSString else {
+                throw SocketPacketError.nonStringKey(path: Self.path(root, stack.dropLast()))
+            }
+            try consumeNode()
+            stack[top].key = try foundationString(key)
+            try consumeBytes(1)
+            return Unmanaged<AnyObject>.fromOpaque(valuePointer).takeUnretainedValue()
+        }
+    }
+
+    /// Returns the normalized scalar, or opens a container and returns `nil`.
+    private mutating func visit(_ value: Any, depth: Int, root: String, stack: inout [Frame]) throws -> Any? {
+        guard depth <= SocketPacket.maximumEmitNestingDepth else {
+            throw SocketPacketError.nestingTooDeep(path: Self.path(root, stack[...]),
+                                                   limit: SocketPacket.maximumEmitNestingDepth)
+        }
+        try consumeNode()
+
+        // `value is AnyObject` is NOT this check: Swift values bridge to
+        // AnyObject too. Inspect the dynamic metatype before any collection cast.
+        if Swift.type(of: value) is AnyClass {
+            let object = value as AnyObject
+            if let text = object as? NSString { return try foundationString(text) }
+            if let numeric = object as? NSNumber { return try number(numeric) }
+            if object is NSNull { try consumeBytes(4); return NSNull() }
+            if let array = object as? NSArray { return try open(array, root: root, stack: &stack) }
+            if let dictionary = object as? NSDictionary { return try open(dictionary, root: root, stack: &stack) }
+            if let date = object as? NSDate { return try string(SocketPacket.iso8601String(from: date as Date)) }
+            if let data = object as? NSData {
+                guard allowBinary else { throw unsupported("Data", root, stack) }
+                guard data.length <= bytesLeft else { throw SocketPacketError.payloadTooLarge(limit: maximumBytes) }
+                return try binary(data as Data, depth: depth, root: root, stack: stack)
+            }
+            throw unsupported(String(describing: Swift.type(of: value)), root, stack)
+        }
+
+        // Only native values reach these casts; Foundation collection casts
+        // above never bridge their children recursively.
+        switch value {
+        case let text as String: return try string(text)
+        case let integer as Int: return try number(integer as NSNumber)
+        case let array as [Any]:
+            try openContainer(count: array.count)
+            stack.append(Frame(source: .array(array), count: array.count, isArray: true))
+            stack[stack.count - 1].items.reserveCapacity(array.count)
+            return nil
+        case let dictionary as [String: Any]:
+            try openContainer(count: dictionary.count, dictionary: true)
+            stack.append(Frame(source: .dictionary(dictionary), count: dictionary.count, isArray: false))
+            stack[stack.count - 1].entries.reserveCapacity(dictionary.count)
+            return nil
+        case let date as Date: return try string(SocketPacket.iso8601String(from: date))
+        case let data as Data: return try binary(data, depth: depth, root: root, stack: stack)
+        case let numeric as NSNumber: return try number(numeric)
+        case is [AnyHashable: Any]: throw SocketPacketError.nonStringKey(path: Self.path(root, stack[...]))
+        default: throw unsupported(String(describing: Swift.type(of: value)), root, stack)
+        }
+    }
+
+    private func unsupported(_ type: String, _ root: String, _ stack: [Frame]) -> SocketPacketError {
+        .unsupportedValue(path: Self.path(root, stack[...]), type: type)
+    }
+
+    private mutating func openContainer(count: Int, dictionary: Bool = false) throws {
+        // Check before allocating output capacity or a dictionary's pointer table.
+        guard count <= nodesLeft / (dictionary ? 2 : 1) else {
+            throw SocketPacketError.tooManyNodes(limit: maximumNodes)
+        }
+        try consumeBytes(2 + max(0, count - 1))
+    }
+
+    private mutating func open(_ array: NSArray, root: String, stack: inout [Frame]) throws -> Any? {
+        let identity = ObjectIdentifier(array)
+        guard ancestors.insert(identity).inserted else {
+            throw SocketPacketError.cyclicPayload(path: Self.path(root, stack[...]))
+        }
+        let count = CFArrayGetCount(unsafeBitCast(array, to: CFArray.self))
+        try openContainer(count: count)
+        var frame = Frame(source: .foundationArray(array), count: count, isArray: true)
+        frame.identity = identity
+        frame.items.reserveCapacity(count)
+        stack.append(frame)
+        return nil
+    }
+
+    private mutating func open(_ dictionary: NSDictionary, root: String, stack: inout [Frame]) throws -> Any? {
+        let identity = ObjectIdentifier(dictionary)
+        guard ancestors.insert(identity).inserted else {
+            throw SocketPacketError.cyclicPayload(path: Self.path(root, stack[...]))
+        }
+        let cf = unsafeBitCast(dictionary, to: CFDictionary.self)
+        let count = CFDictionaryGetCount(cf)
+        try openContainer(count: count, dictionary: true)
+        // The frame retains the dictionary, and with it these children.
+        var keys = [UnsafeRawPointer?](repeating: nil, count: count)
+        var values = [UnsafeRawPointer?](repeating: nil, count: count)
+        CFDictionaryGetKeysAndValues(cf, &keys, &values)
+        var frame = Frame(source: .foundationDictionary(dictionary, keys: keys, values: values), count: count, isArray: false)
+        frame.identity = identity
+        frame.entries.reserveCapacity(count)
+        stack.append(frame)
+        return nil
+    }
+
+    // MARK: Budgets
+
     private mutating func consumeNode() throws {
         guard nodesLeft > 0 else { throw SocketPacketError.tooManyNodes(limit: maximumNodes) }
         nodesLeft -= 1
@@ -510,27 +676,24 @@ internal struct SocketEmitNormalizer {
         bytesLeft -= count
     }
 
-    private func checkChildren(_ count: Int, dictionary: Bool = false) throws {
-        // Check before allocating output capacity or a dictionary's pointer table.
-        guard count <= nodesLeft / (dictionary ? 2 : 1) else {
-            throw SocketPacketError.tooManyNodes(limit: maximumNodes)
-        }
-    }
+    // MARK: Scalars
 
-    /// Charges an upper bound for JSONSerialization's escaped UTF-8 spelling,
-    /// stopping at the first over-budget scalar, before serializing a whole graph.
+    /// Charges the escaped UTF-8 spelling.
     private mutating func string(_ value: String) throws -> String {
-        try consumeBytes(2) // quotes
-        for scalar in value.unicodeScalars {
-            switch scalar.value {
-            case 8, 9, 10, 12, 13, 34, 47, 92: try consumeBytes(2)
-            case 0...31, 0x2028, 0x2029: try consumeBytes(6)
-            case 0...0x7F: try consumeBytes(1)
-            case 0x80...0x7FF: try consumeBytes(2)
-            case 0x800...0xFFFF: try consumeBytes(3)
-            default: try consumeBytes(4)
+        guard value.utf8.count <= bytesLeft else { throw SocketPacketError.payloadTooLarge(limit: maximumBytes) }
+        var value = value
+        let escaping = value.withUTF8 { bytes in
+            var extra = 2 // quotes
+            for byte in bytes where byte < 0x30 || byte == 0x5C {
+                switch byte {
+                case 8, 9, 10, 12, 13, 34, 47, 92: extra += 1
+                case 0..<0x20: extra += 5
+                default: break
+                }
             }
+            return extra
         }
+        try consumeBytes(value.utf8.count + escaping)
         return value
     }
 
@@ -544,29 +707,33 @@ internal struct SocketEmitNormalizer {
     }
 
     private mutating func number(_ value: NSNumber) throws -> Any {
-        if CFGetTypeID(value) != CFBooleanGetTypeID(), !value.doubleValue.isFinite {
+        if CFGetTypeID(value) == CFBooleanGetTypeID() {
+            try consumeBytes(value.boolValue ? 4 : 5)
+        } else if let integer = SocketJSONWriter.integer(value) {
+            var digits = integer < 0 ? 2 : 1
+            var rest = integer.magnitude
+            while rest > 9 { digits += 1; rest /= 10 }
+            try consumeBytes(digits)
+        } else if !value.doubleValue.isFinite {
             try consumeBytes(4)
             return NSNull()
+        } else if value is NSDecimalNumber {
+            try consumeBytes(value.stringValue.utf8.count)
+        } else {
+            // The longest spelling of a double with 17 significant digits.
+            try consumeBytes(24)
         }
-        // Leaf-only serialization cannot recurse into a Foundation container.
-        // It also accounts for booleans, full-width integers and decimal numbers.
-        let encoded: Data
-        do {
-            encoded = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
-        } catch {
-            throw SocketPacketError.unserializablePayload(error.localizedDescription)
-        }
-        try consumeBytes(encoded.count)
         return value
     }
 
-    private mutating func binary(_ value: Data, depth: Int, path: String) throws -> Data {
-        guard allowBinary else { throw SocketPacketError.unsupportedValue(path: path, type: "Data") }
+    private mutating func binary(_ value: Data, depth: Int, root: String, stack: [Frame]) throws -> Data {
+        guard allowBinary else { throw unsupported("Data", root, stack) }
         // Reserve the eventual placeholder's two keys and two scalar values now,
         // before ack registration. Its dictionary replaces the already-counted
         // Data node; its children need one further nesting level at serialization.
         guard depth < SocketPacket.maximumEmitNestingDepth else {
-            throw SocketPacketError.nestingTooDeep(path: path, limit: SocketPacket.maximumEmitNestingDepth)
+            throw SocketPacketError.nestingTooDeep(path: Self.path(root, stack[...]),
+                                                   limit: SocketPacket.maximumEmitNestingDepth)
         }
         for _ in 0..<4 { try consumeNode() }
         try consumeBytes(value.count)
@@ -574,116 +741,5 @@ internal struct SocketEmitNormalizer {
         // node limit bounds the index; 64 bytes exceeds its largest JSON spelling.
         try consumeBytes(64)
         return value
-    }
-
-    mutating func normalize(_ value: Any, depth: Int = -1, path: String = "payload") throws -> Any {
-        guard depth <= SocketPacket.maximumEmitNestingDepth else {
-            throw SocketPacketError.nestingTooDeep(path: path, limit: SocketPacket.maximumEmitNestingDepth)
-        }
-        try consumeNode()
-
-        // `value is AnyObject` is NOT this check: Swift values bridge to
-        // AnyObject too. Inspect the dynamic metatype before any collection cast.
-        if Swift.type(of: value) is AnyClass {
-            let object = value as AnyObject
-            if let array = object as? NSArray {
-                return try foundationArray(array, depth: depth, path: path)
-            }
-            if let dictionary = object as? NSDictionary {
-                return try foundationDictionary(dictionary, depth: depth, path: path)
-            }
-            if object is NSNull { try consumeBytes(4); return NSNull() }
-            if let text = object as? NSString { return try foundationString(text) }
-            if let numeric = object as? NSNumber { return try number(numeric) }
-            if let date = object as? NSDate { return try string(SocketPacket.iso8601String(from: date as Date)) }
-            if let data = object as? NSData {
-                guard allowBinary else { throw SocketPacketError.unsupportedValue(path: path, type: "Data") }
-                guard data.length <= bytesLeft else { throw SocketPacketError.payloadTooLarge(limit: maximumBytes) }
-                return try binary(data as Data, depth: depth, path: path)
-            }
-            throw SocketPacketError.unsupportedValue(path: path, type: String(describing: Swift.type(of: value)))
-        }
-
-        // Only native values reach these casts; Foundation collection casts
-        // above never bridge their children recursively.
-        switch value {
-        case let text as String: return try string(text)
-        case let date as Date: return try string(SocketPacket.iso8601String(from: date))
-        case let data as Data: return try binary(data, depth: depth, path: path)
-        case let numeric as NSNumber: return try number(numeric)
-        case let array as [Any]:
-            try checkChildren(array.count)
-            try consumeBytes(2 + max(0, array.count - 1))
-            var result = [Any]()
-            result.reserveCapacity(array.count)
-            for (index, child) in array.enumerated() {
-                result.append(try normalize(child, depth: depth + 1, path: "\(path)[\(index)]"))
-            }
-            return result
-        case let dictionary as [String: Any]:
-            try checkChildren(dictionary.count, dictionary: true)
-            try consumeBytes(2 + max(0, dictionary.count - 1))
-            var result = [String: Any](minimumCapacity: dictionary.count)
-            for (index, entry) in dictionary.enumerated() {
-                try consumeNode()
-                let key = try string(entry.key)
-                try consumeBytes(1) // colon
-                // Do not copy an unbounded key into every error-path string.
-                result[key] = try normalize(entry.value, depth: depth + 1, path: "\(path).value[\(index)]")
-            }
-            return result
-        case is [AnyHashable: Any]: throw SocketPacketError.nonStringKey(path: path)
-        default: throw SocketPacketError.unsupportedValue(path: path, type: String(describing: Swift.type(of: value)))
-        }
-    }
-
-    private mutating func foundationArray(_ array: NSArray, depth: Int, path: String) throws -> [Any] {
-        let identity = ObjectIdentifier(array)
-        guard ancestors.insert(identity).inserted else { throw SocketPacketError.cyclicPayload(path: path) }
-        defer { ancestors.remove(identity) }
-        return try withExtendedLifetime(array) {
-            let cf = unsafeBitCast(array, to: CFArray.self)
-            let count = CFArrayGetCount(cf)
-            try checkChildren(count)
-            try consumeBytes(2 + max(0, count - 1))
-            var result = [Any]()
-            result.reserveCapacity(count)
-            for index in 0..<count {
-                guard let pointer = CFArrayGetValueAtIndex(cf, index) else {
-                    throw SocketPacketError.unserializablePayload("null Foundation array entry")
-                }
-                let child = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
-                result.append(try normalize(child, depth: depth + 1, path: "\(path)[\(index)]"))
-            }
-            return result
-        }
-    }
-
-    private mutating func foundationDictionary(_ dictionary: NSDictionary, depth: Int, path: String) throws -> [String: Any] {
-        let identity = ObjectIdentifier(dictionary)
-        guard ancestors.insert(identity).inserted else { throw SocketPacketError.cyclicPayload(path: path) }
-        defer { ancestors.remove(identity) }
-        return try withExtendedLifetime(dictionary) {
-            let cf = unsafeBitCast(dictionary, to: CFDictionary.self)
-            let count = CFDictionaryGetCount(cf)
-            try checkChildren(count, dictionary: true)
-            try consumeBytes(2 + max(0, count - 1))
-            var keys = [UnsafeRawPointer?](repeating: nil, count: count)
-            var values = [UnsafeRawPointer?](repeating: nil, count: count)
-            CFDictionaryGetKeysAndValues(cf, &keys, &values)
-            var result = [String: Any](minimumCapacity: count)
-            for index in 0..<count {
-                guard let keyPointer = keys[index], let valuePointer = values[index],
-                      let keyObject = Unmanaged<AnyObject>.fromOpaque(keyPointer).takeUnretainedValue() as? NSString else {
-                    throw SocketPacketError.nonStringKey(path: path)
-                }
-                try consumeNode()
-                let key = try foundationString(keyObject)
-                try consumeBytes(1)
-                let child = Unmanaged<AnyObject>.fromOpaque(valuePointer).takeUnretainedValue()
-                result[key] = try normalize(child, depth: depth + 1, path: "\(path).value[\(index)]")
-            }
-            return result
-        }
     }
 }

@@ -107,6 +107,12 @@ internal final class URLSessionWebSocketConnection: EngineWebSocketConnection {
         #endif
     }
 
+    internal func ping(completion: @escaping (Error?) -> Void) {
+        guard let task = task else { return completion(EngineWebSocketError.notOpen) }
+        let callback = SocketUncheckedSendableBox(completion)
+        task.sendPing { callback.value($0) }
+    }
+
     internal func receive(completion: @escaping (Result<EngineWebSocketMessage, Error>) -> Void) {
         guard let task = task else {
             completion(.failure(EngineWebSocketError.notOpen))

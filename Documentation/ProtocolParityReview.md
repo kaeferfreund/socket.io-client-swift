@@ -312,7 +312,9 @@ Ported from `socket.io-parser/test/parser.js`:
   into hardening against a hostile peer. `maximumNestingDepth` is the one limit
   that stays on by default (512, hard cap 1024): `JSONSerialization` can
   overflow the stack on deeply nested input, which no real payload approaches
-  but a malicious one can. An invalid option set is rejected before connecting.
+  but a malicious one can. A dispatch worker thread runs out of stack at about
+  400 levels already, so documents deeper than 64 levels are decoded on a thread
+  with 8 MB of stack (2026-12-29). An invalid option set is rejected before connecting.
 - **A payload-less CONNECT_ERROR (`4`, `4/nsp,`) is a parse error on `.three`.**
   JS decodes it, then throws in `onpacket` reading `packet.data.message`, which
   its manager reports as the same `parse error` close — so the observable
@@ -415,8 +417,11 @@ packet. JS `JSON.stringify` never does that: it produces the value or throws.
   DISCONNECT as raw strings — so this only makes the encoder able to reproduce
   the reference encoder, which the new differential direction relies on.
 - **`JSONSerialization` is never handed an invalid graph.** It raises an
-  uncatchable Objective-C exception for one, so validity is checked with
-  `isValidJSONObject` before every encode.
+  uncatchable Objective-C exception for one, so validity was checked with
+  `isValidJSONObject` before every encode. Since 2026-12-29 outgoing packets are
+  written by `SocketJSONWriter`, which throws instead. It produces the same bytes
+  as `JSONSerialization` with sorted keys (`SocketJSONWriterTest` compares both);
+  only keys that differ in accented letters may be ordered differently.
 
 **Deliberate deviations.**
 
@@ -435,8 +440,8 @@ packet. JS `JSON.stringify` never does that: it produces the value or throws.
   `KeyValuePairs`) plus a custom JSON writer. **Decision (2026-09-19): keep
   sorted keys and document the difference.** Decoders on both sides treat the
   orders as equal, which the encode differential proves.
-- **Escaped slashes.** `JSONSerialization` writes `/` as `\/`; `JSON.stringify`
-  leaves it unescaped. Both decode to the same string. Number formatting for
+- **Escaped slashes.** Like `JSONSerialization` before it, `SocketJSONWriter`
+  writes `/` as `\/`; `JSON.stringify` leaves it unescaped. Both decode to the same string. Number formatting for
   very large or very small doubles (JS `1e+21`) is also not guaranteed to be
   byte-identical. Same decision as above: documented, not changed.
 - **Bounded Foundation normalization (2026-09-19 follow-up).** Foundation
@@ -447,7 +452,7 @@ packet. JS `JSON.stringify` never does that: it produces the value or throws.
   escaped-JSON/binary budget (64 bytes per attachment placeholder). These
   finite encoding bounds deliberately differ from JS and do not bound queue
   retention or total process memory. Hand-built packets are normalized before
-  JSONSerialization too; error logging never describes the rejected graph.
+  they are written too; error logging never describes the rejected graph.
   `SocketPacketEncoderTest` covers cycles, shared containers, public error/ack
   delivery and limit boundaries. Gate **R2 is closed with documented
   deviations** (decision 2026-09-19); the deviations are the budgets above,

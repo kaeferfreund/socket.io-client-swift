@@ -27,22 +27,22 @@ import Foundation
 
 /// A class that represents a waiting ack call.
 ///
+/// An event is acknowledged once, like in JS, where all listeners receive the
+/// same ack function and only its first call sends: after the first `with(_:)`
+/// of any handler, further calls do nothing.
+///
 /// **NOTE**: You should not store this beyond the life of the event handler.
 public final class SocketAckEmitter: NSObject {
-    private unowned let socket: SocketIOClient
+    private weak var socket: SocketIOClient?
     private let ackNum: Int
-
-    /// A view into this emitter where emits do not check for binary data.
-    ///
-    /// Usage:
-    ///
-    /// ```swift
-    /// ack.rawEmitView.with(myObject)
-    /// ```
-    ///
-    /// **NOTE**: It is not safe to hold on to this view beyond the life of the socket.
-    @objc
-    public private(set) lazy var rawEmitView = SocketRawAckView(socket: socket, ackNum: ackNum)
+    /// The server tracks acknowledgements per session, and a new session counts
+    /// from 0 again: an answer given after a reconnect must not match an
+    /// unrelated event there.
+    private let session: UInt64
+    private var sent = false
+    /// Guards `sent`, held for a flip only. Shared, because every received event
+    /// creates an emitter and hardly any two are answered at the same moment.
+    private static let sentLock = NSLock()
 
     // MARK: Properties
 
@@ -60,6 +60,7 @@ public final class SocketAckEmitter: NSObject {
     public init(socket: SocketIOClient, ackNum: Int) {
         self.socket = socket
         self.ackNum = ackNum
+        self.session = ackNum == -1 ? 0 : socket.sessionGeneration
     }
 
     // MARK: Methods
@@ -71,13 +72,7 @@ public final class SocketAckEmitter: NSObject {
     ///
     /// - parameter items: A variable number of items to send when acking.
     public func with(_ items: SocketData...) {
-        guard ackNum != -1 else { return }
-
-        do {
-            socket.emitAck(ackNum, with: try items.map({ try $0.socketRepresentation() }))
-        } catch {
-            socket.handleClientEvent(.error, data: [ackNum, items, error])
-        }
+        send(items, binary: true)
     }
 
     /// Call to ack receiving this event.
@@ -85,11 +80,57 @@ public final class SocketAckEmitter: NSObject {
     /// - parameter items: An array of items to send when acking. Use `[]` to send nothing.
     @objc
     public func with(_ items: [Any]) {
-        guard ackNum != -1 else { return }
-
-        socket.emitAck(ackNum, with: items)
+        send(encodable: items, binary: true)
     }
 
+    internal func send(_ items: [SocketData], binary: Bool) {
+        guard ackNum != -1, let socket = socket else { return }
+
+        do {
+            send(encodable: try items.map({ try $0.socketRepresentation() }), binary: binary)
+        } catch {
+            socket.handleClientEvent(.error, data: [ackNum, items, error])
+        }
+    }
+
+    internal func send(encodable items: [Any], binary: Bool) {
+        guard ackNum != -1, let socket = socket else { return }
+
+        // A payload that cannot be sent leaves the acknowledgement open, so the
+        // handler can still answer with another one.
+        let payload: [Any]
+        do {
+            payload = try SocketPacket.jsonSafeEmitData(items, allowBinary: binary)
+        } catch {
+            return socket.handleClientEvent(.error, data: [ackNum, items, error])
+        }
+        Self.sentLock.lock()
+        let isFirst = !sent
+        sent = true
+        Self.sentLock.unlock()
+        guard isFirst else {
+            return DefaultSocketLogger.Logger.log("Event \(ackNum) is already acknowledged", type: "SocketAckEmitter")
+        }
+        guard socket.sessionGeneration == session else {
+            return socket.handleClientEvent(.error, data: ["Tried acknowledging an event of an earlier connection"])
+        }
+        if binary { socket.emitAck(ackNum, with: payload) }
+        else { socket.emit(payload, ack: ackNum, binary: false, isAck: true, normalized: true) }
+    }
+}
+
+extension SocketAckEmitter {
+    /// A view into this emitter where emits do not check for binary data.
+    ///
+    /// Usage:
+    ///
+    /// ```swift
+    /// ack.rawEmitView.with(myObject)
+    /// ```
+    ///
+    /// **NOTE**: It is not safe to hold on to this view beyond the life of the socket.
+    @objc
+    public var rawEmitView: SocketRawAckView { SocketRawAckView(emitter: self) }
 }
 
 /// A class that represents an emit that will request an ack that has not yet been sent.
@@ -137,16 +178,20 @@ public final class OnAckCallback: NSObject {
             callback(error == nil ? data : [SocketAckStatus.noAck.rawValue])
         }, attemptTimeout: seconds == 0 ? nil : seconds, binary: binary) { return }
 
-        socket.ackHandlers.addAck(ackNumber, callback: callback)
-        socket.emit(items, ack: ackNumber, binary: binary)
-
-        guard seconds != 0 else { return }
-
-        socket.manager?.handleQueue.socketAsyncAfter(deadline: DispatchTime.now() + seconds) {[weak socket] in
-            guard let socket = socket else { return }
-
-            socket.ackHandlers.timeoutAck(self.ackNumber)
+        // The timer holds the ack number only, not the payload, and ends with
+        // the acknowledgement. Like JS, a timed-out packet that is still
+        // buffered is not sent later.
+        let id = ackNumber
+        let timer = seconds == 0 ? nil : DispatchWorkItem { [weak socket] in
+            socket?.dropBufferedEmit(ack: id)
+            socket?.ackHandlers.timeoutAck(id)
         }
+        socket.ackHandlers.addAck(id, callback: callback, timer: timer)
+        socket.emit(items, ack: id, binary: binary)
+
+        guard let timer = timer, !timer.isCancelled else { return }
+
+        socket.manager?.handleQueue.socketAsyncAfter(deadline: DispatchTime.now() + seconds, execute: timer)
     }
 
 }

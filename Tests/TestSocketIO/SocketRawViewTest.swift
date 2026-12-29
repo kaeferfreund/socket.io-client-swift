@@ -31,12 +31,15 @@ final class SocketRawViewTest: XCTestCase {
         let ack = SocketAckEmitter(socket: socket, ackNum: 7)
         XCTAssertTrue(ack.expected)
         ack.rawEmitView.with("value", 42)
-        ack.rawEmitView.with(["array", 43] as [Any])
-        ack.with(["ordinary", 44] as [Any])
+        SocketAckEmitter(socket: socket, ackNum: 8).rawEmitView.with(["array", 43] as [Any])
+        SocketAckEmitter(socket: socket, ackNum: 9).with(["ordinary", 44] as [Any])
+        // One event is acknowledged once, whichever view answered.
+        ack.with("again")
+        ack.rawEmitView.with("again")
         drain()
         XCTAssertEqual(engine.sentPackets.map { $0.0 }, [
             "2[\"raw\",\"value\",42]", "37[\"value\",42]",
-            "37[\"array\",43]", "37[\"ordinary\",44]"
+            "38[\"array\",43]", "39[\"ordinary\",44]"
         ])
         XCTAssertTrue(engine.sentPackets.allSatisfy { $0.1.isEmpty })
     }

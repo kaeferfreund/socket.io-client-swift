@@ -31,7 +31,14 @@ final class TestServerProcess {
         installationLock.lock()
         defer { installationLock.unlock() }
         let fixtures = fixturesDir()
-        let lock = try Data(contentsOf: fixtures.appendingPathComponent("package-lock.json"))
+        let lockfile = fixtures.appendingPathComponent("package-lock.json")
+        // Other test processes may install at the same time, and `npm ci` starts
+        // by deleting `node_modules`. Closing the file releases the lock.
+        let descriptor = open(lockfile.path, O_RDONLY)
+        guard descriptor >= 0 else { throw Error.nodeMissing }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw Error.nodeMissing }
+        let lock = try Data(contentsOf: lockfile)
         let marker = fixtures.appendingPathComponent("node_modules/.swift-fixture-lock")
         if (try? Data(contentsOf: marker)) == lock { return }
         let process = Process()

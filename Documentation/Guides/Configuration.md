@@ -79,7 +79,7 @@ Frequently used options:
 | .path(String) | Socket.IO HTTP endpoint |
 | .connectParams(...) | Connection query parameters |
 | .extraHeaders(...) | Additional HTTP headers |
-| .connectTimeout(Double) | Engine.IO handshake timeout |
+| .connectTimeout(Double) | Engine.IO handshake timeout; also how long the next CONNECT of a namespace waits for the answer to the last one (20 seconds with `.infinity`) |
 | .requestTimeout(Double) | Per-polling-request idle and total timeout, in seconds (17.0.1+) |
 | .clientCertificate(URLCredential) | Client identity for mutual TLS (17.0.1+) |
 | .reconnects(Bool) | Enable/disable automatic reconnect |
@@ -99,6 +99,50 @@ Frequently used options:
 | .handleQueue(DispatchQueue) | Serial queue owning client interaction |
 
 For the complete set, see SocketIOClientOption.
+
+Assigning `manager.config` replaces the configuration: an option the new one no longer
+contains returns to its default. A value set directly on the manager, for example
+`manager.reconnects = false`, is kept when neither configuration contains its option.
+The logger and `handleQueue` are never reset. Two
+`SocketIOClientOption` values are equal when they are the same option, whatever they
+contain.
+
+## Resource limits
+
+Like the JavaScript client, this one does not limit how much it retains. For an app
+that talks to a server it does not control, or that may stay offline while it keeps
+emitting, set limits that fit its traffic, for example:
+
+```swift
+let manager = SocketManager(
+    socketURL: URL(string: "https://example.com")!,
+    config: [
+        .bufferLimits(SocketBufferLimits(
+            maximumSendBufferPackets: 1_000,
+            maximumSendBufferBytes: 16 * 1024 * 1024,
+            maximumRetryQueuePackets: 1_000,
+            maximumRetryQueueBytes: 16 * 1024 * 1024,
+            maximumRecoveryReplayPackets: 10_000,
+            maximumRecoveryReplayBytes: 32 * 1024 * 1024,
+            maximumUnparsedPackets: 10_000,
+            maximumUnparsedBytes: 32 * 1024 * 1024,
+            maximumPollingResponseBytes: 16 * 1024 * 1024,
+            binaryReconstructionTimeout: 30
+        )),
+        .parserOptions(SocketParserOptions(
+            maximumBinaryPacketBytes: 16 * 1024 * 1024,
+            maximumTextPacketBytes: 4 * 1024 * 1024
+        )),
+        .webSocketOptions(SocketWebSocketOptions(
+            maximumPendingBytes: 32 * 1024 * 1024
+        ))
+    ]
+)
+```
+
+An emit over a limit fails with a `SocketBufferLimitError`; incoming data over a limit
+closes the connection, which then reconnects as usual. A volatile emit is never buffered
+and needs no limit.
 
 ## Polling request timeout and client certificates (17.0.1)
 
@@ -273,7 +317,8 @@ let manager = SocketManager(
 )
 ```
 
-it must be serial.
+it must be serial. Change `manager.handleQueue` only while the manager is disconnected:
+callbacks that are already scheduled still run on the previous queue.
 
 Event handlers execute on that queue.
 

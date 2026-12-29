@@ -542,8 +542,8 @@ final class SocketStateRecoveryTest: XCTestCase {
         manager.engine = engine
         manager.setTestStatus(.connected)
 
-        // Date() is not JSON-serializable via JSONSerialization; it throws.
-        socket.connectPayload = ["bad": Date()]
+        // An object without a JSON representation.
+        socket.connectPayload = ["bad": NSObject()]
 
         let expect = expectation(description: ".error fired")
         var captured: [Any] = []
@@ -581,7 +581,7 @@ final class SocketStateRecoveryTest: XCTestCase {
             noDisconnect.fulfill()
         }
 
-        socket.connect(withPayload: ["bad": Date()], timeoutAfter: 0, withHandler: nil)
+        socket.connect(withPayload: ["bad": NSObject()], timeoutAfter: 0, withHandler: nil)
 
         wait(for: [expect, noDisconnect], timeout: 0.1)
         XCTAssertNil(engine.lastSent, "engine must NOT be sent to on serialization failure")
@@ -611,7 +611,7 @@ final class SocketStateRecoveryTest: XCTestCase {
             noDisconnect.fulfill()
         }
 
-        socket.connect(withPayload: ["bad": Date()], timeoutAfter: 0.05, withHandler: {
+        socket.connect(withPayload: ["bad": NSObject()], timeoutAfter: 0.05, withHandler: {
             timeoutExpect.fulfill()
         })
 

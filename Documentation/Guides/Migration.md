@@ -2,6 +2,31 @@
 
 [Documentation index](../README.md) · [Project overview](../../README.md)
 
+## Updating within 18.x
+
+18.1.0 changes no declaration, but some behavior now follows the
+JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has the full list:
+
+- Only the first `ack.with(_:)` for an event sends an answer.
+- An `ack.with(_:)` after a reconnect is not sent and is reported as `.error`.
+- `SocketManager.connect()` during a reconnect attempt no longer starts another one.
+- The `.disconnect` events of `SocketManager.disconnect()` arrive before that call returns.
+- Handlers of `on(clientEvent: .ping)` and other client events no longer run for server
+  events with the same name.
+- With `.retries`, `rawEmitView.emit` and `SocketManager.emitAll` need a finite `.ackTimeout`,
+  as `emit` already did. Without one they report `.error` and send nothing.
+- `connect()` right after `disconnect()` on a connected namespace joins again one round trip
+  later, once the server has read that it left. A custom engine must call the `completion` of
+  every write, as `SocketEngineSpec` asks; otherwise the join waits for `connectTimeout`, and
+  with a subclass of `SocketEngine` for the next connection.
+- When a namespace is joined with new credentials and the answer to the earlier CONNECT takes
+  longer than `connectTimeout`, a late answer makes the client open a new connection once. Set
+  a longer `.connectTimeout` if your server needs more time to authenticate (with `.infinity`,
+  namespaces use 20 seconds), and give `connect(timeoutAfter:)` at least as much.
+- Options omitted from a new `manager.config` return to their defaults.
+- The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
+  if you relied on it.
+
 ## Migrating from 17.x to 18
 
 The main breaking change in 18.0: configured `.cookies(...)` are scoped like a browser

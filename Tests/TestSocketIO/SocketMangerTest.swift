@@ -84,10 +84,13 @@ class SocketMangerTest : XCTestCase {
         wait(for: [expect], timeout: 0.3)
     }
     
-    func testManagerCallConnectWhenConnectingAndMoreThanOneReconnect() {
+    /// JS `open()` returns while `_readyState` is "opening", also for a reconnect
+    /// attempt in flight; restarting it would drop a connection about to open.
+    func testManagerDoesNotRestartAReconnectAttemptInFlight() {
         setUpSockets()
         
-        let expect = expectation(description: "The manager should call connect on the engine")
+        let expect = expectation(description: "The manager should not call connect on the engine")
+        expect.isInverted = true
         let engine = TestEngine(client: manager, url: manager.socketURL, options: nil)
         
         engine.onConnect = {
@@ -99,7 +102,7 @@ class SocketMangerTest : XCTestCase {
         
         manager.connect()
 
-        wait(for: [expect], timeout: 0.8)
+        wait(for: [expect], timeout: 0.3)
     }
 
     func testManagerCallsDisconnect() {

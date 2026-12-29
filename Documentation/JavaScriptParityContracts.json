@@ -2109,7 +2109,7 @@
         "JS-048"
       ],
       "kind": "native-assertion-equivalent",
-      "assertions": "AutoConnect manager opens root and /foo, then disconnects both from root connect callback. Assert exact real engine packet-create sequence [0,0/foo,,1,1/foo,], including no duplicate CONNECTs and subscription order. Native explicit root CONNECT/DISCONNECT namespace syntax alone is canonicalized.",
+      "assertions": "AutoConnect manager opens root and /foo, then disconnects both from root connect callback. Assert exact real engine packet-create sequence [0,0/foo,,1], including no duplicate CONNECTs and subscription order; like the JS runtime, no DISCONNECT is sent for the still unanswered /foo. Native explicit root CONNECT/DISCONNECT namespace syntax alone is canonicalized.",
       "tests": [
         {
           "path": "Tests/TestSocketIO/E2E/JSParityE2ETest.swift",

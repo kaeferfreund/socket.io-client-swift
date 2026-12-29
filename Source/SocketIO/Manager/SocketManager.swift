@@ -105,6 +105,18 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         set { crossQueueLock.lock(); _engineAttempt = newValue; crossQueueLock.unlock() }
     }
     private var _engineAttempt: UInt64 = 0
+    /// `connectionAttempt` for readers on other queues.
+    private var startedAttempt: UInt64 {
+        get { crossQueueLock.lock(); defer { crossQueueLock.unlock() }; return _startedAttempt }
+        set { crossQueueLock.lock(); _startedAttempt = newValue; crossQueueLock.unlock() }
+    }
+    private var _startedAttempt: UInt64 = 0
+
+    /// `disconnect()` was called and the engine has not reported the close yet.
+    private var awaitsRetiredClose = false
+    /// A custom engine has no way to tell the attempts apart, so the close it
+    /// still owes for the previous connection is recognized by its reason.
+    private var ignoresRetiredClose = false
 
     /// Guards the properties that engine-queue callbacks read while the app may
     /// reconfigure the manager: `engine`, `handleQueue`, `bufferLimits` and
@@ -256,7 +268,8 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     private var unparsedPackets = 0
     private var unparsedBytes = 0
     private var receiveBacklogOverflowed = false
-    private var receiveBacklogID: UInt64 = 0
+    /// The attempt whose packets are counted.
+    private var receiveBacklogAttempt: UInt64 = 0
     private let receiveBacklogLock = NSLock()
 
     /// Fires when a half-reconstructed binary packet outlives
@@ -342,7 +355,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     private func startAttempt() {
         connectionAttempt &+= 1
         let attempt = connectionAttempt
+        startedAttempt = attempt
         guard let native = engine as? SocketEngine else {
+            ignoresRetiredClose = awaitsRetiredClose
             // A custom engine may report synchronously from `connect()`.
             engineAttempt = attempt
             engine?.connect()
@@ -358,7 +373,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// `disconnect()` lets the engine report its close. When the app connects
     /// again before that arrived, the report belongs to an attempt that is over,
     /// so its sockets learn here that their session has ended.
-    private func settleRetiredSockets() {
+    internal func settleRetiredSockets() {
         for socket in orderedSockets where socket.status == .connected {
             socket.didDisconnect(reason: "io client disconnect")
         }
@@ -403,7 +418,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         attemptFailed = false
         waitingPackets.removeAll()
         cancelBinaryReconstructionTimer()
-        resetReceiveBacklog()
+        resetReceiveBacklog(for: connectionAttempt &+ 1)
         guard parserOptions.isValid else {
             status = .disconnected
             emitAll(clientEvent: .connectError, data: ["Invalid parser limits"])
@@ -440,7 +455,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
         DefaultSocketLogger.Logger.log("Connect attempt timed out after \(connectTimeout)s", type: SocketManager.logType)
 
+        let attempt = connectionAttempt
         emitAll(clientEvent: .connectError, data: ["timeout"])
+        // A listener may have given up or started another attempt.
+        guard attempt == connectionAttempt, status != .disconnected else { return }
 
         engine?.disconnect(reason: "timeout")
     }
@@ -561,6 +579,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let hasConnection = status == .connected || status == .connecting
         status = .disconnected
 
+        awaitsRetiredClose = hasConnection
         engine?.disconnect(reason: "io client disconnect")
         if !hasConnection { didDisconnect(reason: "io client disconnect") }
     }
@@ -600,9 +619,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             nsps.removeValue(forKey: socket.nsp)
         }
         pendingConnectPayloads.removeValue(forKey: socket.nsp)
-        // JS leaves only a namespace it is connected to. A join that is still
-        // unanswered is left too, so the server does not keep that session.
-        if socket.mayHaveServerSession { engine?.send("1\(socket.nsp),", withData: []) }
+        // Only a namespace the server has confirmed: it treats a DISCONNECT for
+        // any other as a protocol violation and closes the whole connection. An
+        // unanswered join is left when its answer arrives.
+        if socket.status == .connected { engine?.send("1\(socket.nsp),", withData: []) }
 
         socket.didDisconnect(reason: "io client disconnect")
         closeIfNoSocketIsActive()
@@ -675,13 +695,21 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     }
 
     private func _engineDidClose(reason: String, error: SocketTransportError? = nil) {
+        // Only the manager itself closes with this reason, and it is
+        // `.disconnected` then: this is the previous connection of a custom
+        // engine, reported after the next attempt has started.
+        if ignoresRetiredClose, status != .disconnected, reason == "io client disconnect" {
+            ignoresRetiredClose = false
+            return
+        }
+        awaitsRetiredClose = false
         cancelConnectTimeout()
 
         waitingPackets.removeAll()
         // Gate R1: the closed session retains nothing. The backlog permits and
         // the reconstruction deadline belong to the transport that just died.
         cancelBinaryReconstructionTimer()
-        resetReceiveBacklog()
+        resetReceiveBacklog(for: connectionAttempt)
 
         if status != .disconnected {
             status = .notConnected
@@ -751,13 +779,23 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason the engine opened.
     open func engineDidOpen(reason: String) {
+        // A subclass with its own `connect()` opens before the switch it does
+        // not know about. An earlier connection cannot open any more.
+        if let native = engine as? SocketEngine {
+            native.takePreparedAttempt()?()
+            // It may also report from inside `connect()` or on a queue of its
+            // own, ahead of the block that prepares the attempt.
+            if !native.isOnEngineQueue { engineAttempt = startedAttempt }
+        }
         performForCurrentAttempt { $0._engineDidOpen(reason: reason) }
     }
 
     private func _engineDidOpen(reason: String) {
         // JS `_close()` drops the engine's listeners: a handshake that completes
-        // after `disconnect()` must not open the manager again.
-        guard status != .disconnected else { return }
+        // after `disconnect()` must not open the manager again. An override of
+        // `connect()` that never calls super starts no attempt, and its status
+        // stays `.disconnected` until the engine opens.
+        guard status != .disconnected || connectionAttempt == 0 else { return }
         cancelConnectTimeout()
 
         // A handshake that completes after the timer fired is ignored, the way
@@ -853,9 +891,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// - parameter msg: The message that needs parsing.
     open func parseEngineMessage(_ msg: String) {
         let size = msg.utf8.count
-        guard let permit = reserveReceivePermit(bytes: size) else { return }
-
         let attempt = engineAttempt
+        guard let permit = reserveReceivePermit(bytes: size, attempt: attempt) else { return }
+
         handleQueue.socketAsync {
             defer { self.releaseReceivePermit(permit, bytes: size) }
             guard attempt == self.connectionAttempt else { return }
@@ -892,9 +930,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// - parameter data: The data the engine received.
     open func parseEngineBinaryData(_ data: Data) {
         let size = data.count
-        guard let permit = reserveReceivePermit(bytes: size) else { return }
-
         let attempt = engineAttempt
+        guard let permit = reserveReceivePermit(bytes: size, attempt: attempt) else { return }
+
         handleQueue.socketAsync {
             defer { self.releaseReceivePermit(permit, bytes: size) }
             guard attempt == self.connectionAttempt else { return }
@@ -928,12 +966,14 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// backlog is full, in which case the packet is not dispatched and the
     /// connection is closed — dispatching it anyway would be the unbounded
     /// growth this gate exists to prevent.
-    private func reserveReceivePermit(bytes: Int) -> ReceivePermit? {
+    private func reserveReceivePermit(bytes: Int, attempt: UInt64) -> ReceivePermit? {
         let limits = bufferLimits
         guard limits.boundsReceive else { return .uncounted }
 
         receiveBacklogLock.lock()
-        if receiveBacklogOverflowed {
+        // What an earlier connection still delivers is dropped anyway; it must
+        // not use up the quota of this one, let alone close it.
+        if receiveBacklogOverflowed || attempt != receiveBacklogAttempt {
             receiveBacklogLock.unlock()
 
             return nil
@@ -944,6 +984,14 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         if packets > limits.maximumUnparsedPackets || total > limits.maximumUnparsedBytes {
             let measuringBytes = total > limits.maximumUnparsedBytes
             receiveBacklogOverflowed = true
+            // Closed straight from the engine queue: the consumer that cannot
+            // keep up owns `handleQueue`, so a close dispatched there would sit
+            // behind exactly the backlog it is meant to stop. The built-in
+            // engine only queues the close, which happens under the lock so that
+            // `connect()`, which takes it too, cannot get in front of it.
+            let engine = self.engine
+            let queuesClose = engine.map { type(of: $0) == SocketEngine.self } ?? false
+            if queuesClose { engine?.disconnect(reason: "transport error") }
             receiveBacklogLock.unlock()
 
             let error = SocketBufferLimitError(
@@ -953,45 +1001,41 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
                 measuringBytes: measuringBytes
             )
             DefaultSocketLogger.Logger.error(error.description, type: SocketManager.logType)
-            // Closed straight from the engine queue: the consumer that cannot
-            // keep up owns `handleQueue`, so a close dispatched there would sit
-            // behind exactly the backlog it is meant to stop.
-            engine?.disconnect(reason: "transport error")
+            if !queuesClose { engine?.disconnect(reason: "transport error") }
 
             return nil
         }
 
         unparsedPackets = packets
         unparsedBytes = total
-        let backlog = receiveBacklogID
         receiveBacklogLock.unlock()
 
-        return .counted(backlog: backlog)
+        return .counted(attempt: attempt)
     }
 
     /// Whether a dispatched packet was counted against the receive backlog.
     /// Releasing by the permit, not by the current limits, keeps the counters
     /// right when `bufferLimits` changes while packets are in flight.
     /// A permit of an earlier connection must not release quota of this one.
-    private enum ReceivePermit { case counted(backlog: UInt64), uncounted }
+    private enum ReceivePermit { case counted(attempt: UInt64), uncounted }
 
     /// Releases the permit after parsing has finished, not after the dispatch.
     private func releaseReceivePermit(_ permit: ReceivePermit, bytes: Int) {
-        guard case .counted(let backlog) = permit else { return }
+        guard case .counted(let attempt) = permit else { return }
 
         receiveBacklogLock.lock()
         defer { receiveBacklogLock.unlock() }
-        guard backlog == receiveBacklogID else { return }
+        guard attempt == receiveBacklogAttempt else { return }
         unparsedPackets = max(0, unparsedPackets - 1)
         unparsedBytes = max(0, unparsedBytes - bytes)
     }
 
-    private func resetReceiveBacklog() {
+    private func resetReceiveBacklog(for attempt: UInt64) {
         receiveBacklogLock.lock()
         unparsedPackets = 0
         unparsedBytes = 0
         receiveBacklogOverflowed = false
-        receiveBacklogID &+= 1
+        receiveBacklogAttempt = attempt
         receiveBacklogLock.unlock()
     }
 

@@ -130,8 +130,8 @@ let manager = SocketManager(
             binaryReconstructionTimeout: 30
         )),
         .parserOptions(SocketParserOptions(
-            maximumTextPacketBytes: 4 * 1024 * 1024,
-            maximumBinaryPacketBytes: 16 * 1024 * 1024
+            maximumBinaryPacketBytes: 16 * 1024 * 1024,
+            maximumTextPacketBytes: 4 * 1024 * 1024
         )),
         .webSocketOptions(SocketWebSocketOptions(
             maximumPendingBytes: 32 * 1024 * 1024

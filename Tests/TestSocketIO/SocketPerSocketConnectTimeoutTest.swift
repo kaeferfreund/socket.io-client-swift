@@ -136,8 +136,8 @@ final class SocketPerSocketConnectTimeoutTest: XCTestCase {
         XCTAssertEqual(socket.sid, "replacement")
         XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [0])
         let packets = (manager.engine as! MockEngine).sentPackets.map { $0.0 }
-        XCTAssertEqual(Array(packets.prefix(3)), ["0/,", "1/,", "0/,"],
-                       "the old namespace must leave before the replacement joins")
+        XCTAssertEqual(Array(packets.prefix(2)), ["0/,", "0/,"],
+                       "the server closes the connection for a DISCONNECT ahead of its CONNECT")
         socket.handleAck(0, data: ["ok"])
         XCTAssertEqual(replies, 1)
     }

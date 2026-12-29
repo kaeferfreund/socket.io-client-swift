@@ -14,6 +14,11 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
 
     internal private(set) var sentMessageCount: UInt64 = 0
 
+    internal var bytesInFlight: Int {
+        guard let batch = batches.first, batch.index < batch.messages.count else { return 0 }
+        return batch.messages[batch.index].byteCount
+    }
+
     internal var isWritable: Bool {
         assertQueue()
         return state == .open && batches.isEmpty

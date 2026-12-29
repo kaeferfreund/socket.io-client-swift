@@ -12,6 +12,8 @@ JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has t
 - `SocketManager.connect()` during a reconnect attempt no longer starts another one.
 - Handlers of `on(clientEvent: .ping)` and other client events no longer run for server
   events with the same name.
+- With `.retries`, `rawEmitView.emit` and `SocketManager.emitAll` need a finite `.ackTimeout`,
+  as `emit` already did. Without one they report `.error` and send nothing.
 - Options omitted from a new `manager.config` return to their defaults.
 - The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
   if you relied on it.

@@ -213,47 +213,56 @@ public struct SocketPacket : CustomStringConvertible {
     /// Keeps its own stack: the server decides how deep a payload is nested, and
     /// a dispatch worker thread runs out of stack long before the parser's limit.
     private mutating func fillInPlaceholders() {
-        struct Frame {
-            var pending: [Any]
-            /// Empty for an array.
-            let keys: [String]
-            let isArray: Bool
-            var next = 0
+        let attachments = binary
+        data = SocketJSONTree.copy(data) { value in
+            guard let dictionary = value as? JSON,
+                  let marker = dictionary["_placeholder"] as? NSNumber,
+                  CFGetTypeID(marker) == CFBooleanGetTypeID(), marker.boolValue,
+                  let index = Self.placeholderIndex(dictionary["num"], count: attachments.count) else { return nil }
+            return attachments[index]
         }
-        /// The attachment, a container to go through first, or the value itself.
-        func resolve(_ value: Any, _ stack: inout [Frame]) -> Any? {
-            if let dictionary = value as? JSON {
-                if let marker = dictionary["_placeholder"] as? NSNumber,
-                   CFGetTypeID(marker) == CFBooleanGetTypeID(), marker.boolValue,
-                   let index = Self.placeholderIndex(dictionary["num"], count: binary.count) {
-                    return binary[index]
-                }
-                stack.append(Frame(pending: Array(dictionary.values), keys: Array(dictionary.keys), isArray: false))
-                return nil
-            }
-            if let array = value as? [Any] {
-                stack.append(Frame(pending: array, keys: [], isArray: true))
-                return nil
-            }
-            return value
-        }
+    }
+}
 
-        var stack = [Frame(pending: data, keys: [], isArray: true)]
-        while let top = stack.indices.last {
-            let position = stack[top].next
-            if position < stack[top].pending.count {
-                // `nil` opens the container; its result replaces it below.
-                if let value = resolve(stack[top].pending[position], &stack) {
-                    stack[top].pending[position] = value
-                    stack[top].next += 1
-                }
+/// Copies nested arrays and dictionaries.
+internal enum SocketJSONTree {
+    private struct Frame {
+        var pending: [Any]
+        /// Empty for an array.
+        let keys: [String]
+        let isArray: Bool
+        var next = 0
+    }
+
+    /// Returns new containers with the values of `items`. `replace` sees every
+    /// value first; `nil` keeps a scalar and goes through a container.
+    ///
+    /// Keeps its own stack: the server decides how deep a payload is nested, and
+    /// a dispatch worker thread runs out of stack long before the parser's limit.
+    static func copy(_ items: [Any], replacing replace: (Any) throws -> Any?) rethrows -> [Any] {
+        var stack = [Frame(pending: items, keys: [], isArray: true)]
+        while true {
+            let top = stack.count - 1, position = stack[top].next
+            guard position < stack[top].pending.count else {
+                let frame = stack.removeLast()
+                guard top > 0 else { return frame.pending }
+                stack[top - 1].pending[stack[top - 1].next] = frame.isArray
+                    ? frame.pending : [String: Any](uniqueKeysWithValues: zip(frame.keys, frame.pending))
+                stack[top - 1].next += 1
                 continue
             }
-            let frame = stack.removeLast()
-            guard let parent = stack.indices.last else { data = frame.pending; return }
-            stack[parent].pending[stack[parent].next] = frame.isArray
-                ? frame.pending : JSON(uniqueKeysWithValues: zip(frame.keys, frame.pending))
-            stack[parent].next += 1
+            let value = stack[top].pending[position]
+            if let replacement = try replace(value) {
+                stack[top].pending[position] = replacement
+                stack[top].next += 1
+            } else if let dictionary = value as? [String: Any] {
+                // Replaced by its copy once that is complete.
+                stack.append(Frame(pending: Array(dictionary.values), keys: Array(dictionary.keys), isArray: false))
+            } else if let array = value as? [Any] {
+                stack.append(Frame(pending: array, keys: [], isArray: true))
+            } else {
+                stack[top].next += 1
+            }
         }
     }
 }

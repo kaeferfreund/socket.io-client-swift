@@ -88,12 +88,12 @@ public struct SocketTimedEmitter {
         // its manager's serial handleQueue.
         let boxed = SocketUncheckedSendableBox(socket)
         let queue = socket.manager?.handleQueue
-        let snapshot: [SocketValueSnapshot] = try await withTaskCancellationHandler {
+        let snapshot: SocketValueSnapshot = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 socket.emitTimed(event: event, items: items, timeout: timeout, cancellation: state) { error, data in
                     if let error = error { continuation.resume(throwing: error) }
                     else {
-                        do { continuation.resume(returning: try data.map { try SocketValueSnapshot($0) }) }
+                        do { continuation.resume(returning: try SocketValueSnapshot(data)) }
                         catch { continuation.resume(throwing: error) }
                     }
                 }
@@ -104,7 +104,7 @@ public struct SocketTimedEmitter {
                 boxed.value.cancelAsyncEmit(state)
             }
         }
-        return snapshot.map { $0.value }
+        return snapshot.values
     }
 }
 
@@ -139,39 +139,22 @@ extension SocketUncheckedSendableBox: @unchecked Sendable {}
 /// The only values an acknowledgement can contain on the wire. Materializing a
 /// snapshot creates fresh containers for the awaiting task, so mutable JSON
 /// containers on handleQueue cannot be aliased across Swift concurrency domains.
-internal indirect enum SocketValueSnapshot: Sendable {
-    case null
-    case string(String)
-    case number(NSNumber)
-    case binary(Data)
-    case array([SocketValueSnapshot])
-    case object([String: SocketValueSnapshot])
+///
+/// Nothing else refers to these containers, so handing them over is safe.
+internal struct SocketValueSnapshot: @unchecked Sendable {
+    let values: [Any]
 
-    internal init(_ value: Any, depth: Int = 0) throws {
-        guard depth < 1025 else { throw SnapshotError.unsupportedValue }
-        switch value {
-        case is NSNull: self = .null
-        case let value as String: self = .string(value)
-        case let value as NSNumber: self = .number(value.copy() as! NSNumber)
-        case let value as Data:
+    init(_ values: [Any]) throws {
+        self.values = try SocketJSONTree.copy(values) { value in
+            switch value {
+            case is NSNull: return value
+            case let value as String: return value
+            case let value as NSNumber: return value.copy()
             // A value already; several placeholders may refer to one attachment.
-            self = .binary(value)
-        case let value as [Any]:
-            self = .array(try value.map { try Self($0, depth: depth + 1) })
-        case let value as [String: Any]:
-            self = .object(try value.mapValues { try Self($0, depth: depth + 1) })
-        default: throw SnapshotError.unsupportedValue
-        }
-    }
-
-    internal var value: Any {
-        switch self {
-        case .null: return NSNull()
-        case .string(let value): return value
-        case .number(let value): return value
-        case .binary(let value): return value
-        case .array(let value): return value.map { $0.value }
-        case .object(let value): return value.mapValues { $0.value }
+            case let value as Data: return value
+            case is [Any], is [String: Any]: return nil
+            default: throw SnapshotError.unsupportedValue
+            }
         }
     }
 

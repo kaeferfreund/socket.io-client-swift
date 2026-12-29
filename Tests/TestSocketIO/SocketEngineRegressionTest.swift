@@ -32,6 +32,7 @@ private final class RegressionTransport: EngineWebSocketTransport {
         if progress > 0 { progress -= 1; sent += 1 }
         return sent
     }
+    var bytesInFlight = 0
     var texts = [String]()
     var hold = false
     var held = [(Result<Void, Error>) -> Void]()
@@ -176,6 +177,24 @@ final class SocketEngineRegressionTest: XCTestCase {
         engine.engineQueue.sync {
             XCTAssertEqual(transport.aborts, 1)
             XCTAssertEqual(transport.looks, 6, "given up at the first look without progress, not before")
+        }
+    }
+
+    /// Nothing tells how much of one message has been sent, so its size decides.
+    func testAGracefulCloseGivesALargeMessageTheTimeItNeeds() {
+        let engine = webSocketEngine()
+        engine.engineQueue.sync {
+            engine.retirementDeadline = 0.01
+            transport.hold = true
+            transport.bytesInFlight = 100 * 1024 * 1024
+        }
+        engine.write("large", withType: .message, withData: []); drain(engine)
+        engine.disconnect(reason: "io client disconnect"); drain(engine)
+        usleep(200_000)
+        engine.engineQueue.sync {
+            XCTAssertEqual(transport.aborts, 0)
+            transport.held.forEach { $0(.success(())) }
+            XCTAssertEqual(transport.closes, 1)
         }
     }
 

@@ -102,6 +102,8 @@ changelog). Where this client still differs on purpose:
 
 - A socket whose outgoing listener disconnects while the send buffer is flushed
   gets no `connect` after its `disconnect`. JS emits both, in that order.
+- A packet whose outgoing listener ends the session is not sent. JS writes it behind
+  the DISCONNECT, or behind the CONNECT of the next session.
 - A packet of the retry queue that was sent in the current session, by a listener
   that ran just before CONNECT was handled completely, is not sent again. JS sends
   it twice.
@@ -109,6 +111,8 @@ changelog). Where this client still differs on purpose:
   handler.
 - An acknowledgement is bound to the session its event came from. JS sends a late
   answer into the next session, where the ID may belong to another event.
+- When the app leaves a namespace before its CONNECT is answered, that session is
+  ended once the answer arrives. JS leaves it open on the server.
 - Events of a session the app has left are dropped. JS buffers them for the
   session joined next on the same connection.
 - A graceful close gives up after 30 seconds without any progress. JS waits

@@ -172,25 +172,31 @@ public struct SocketBufferLimits : Equatable, Sendable {
     /// estimate for the limit, not the exact wire size: the caller's intent is
     /// "do not retain more than N bytes of my payloads".
     internal static func retainedBytes(of items: [Any]) -> Int {
-        items.reduce(0) { $0 &+ retainedBytes(ofValue: $1) }
-    }
-
-    private static func retainedBytes(ofValue value: Any) -> Int {
-        switch value {
-        case let string as String:
-            return string.utf8.count
-        case let data as Data:
-            return data.count
-        case let array as [Any]:
-            return array.reduce(8) { $0 &+ retainedBytes(ofValue: $1) }
-        case let dictionary as [String: Any]:
-            return dictionary.reduce(8) { $0 &+ $1.key.utf8.count &+ retainedBytes(ofValue: $1.value) }
-        case is NSNull:
-            return 4
-        default:
-            // Numbers, booleans and anything else Foundation boxes.
-            return 8
+        var total = 0
+        // Not recursive: a received payload is as deep as the server made it.
+        var pending = [items]
+        while let values = pending.popLast() {
+            for value in values {
+                switch value {
+                case let string as String:
+                    total &+= string.utf8.count
+                case let data as Data:
+                    total &+= data.count
+                case let array as [Any]:
+                    total &+= 8
+                    pending.append(array)
+                case let dictionary as [String: Any]:
+                    total &+= dictionary.keys.reduce(8) { $0 &+ $1.utf8.count }
+                    pending.append(Array(dictionary.values))
+                case is NSNull:
+                    total &+= 4
+                default:
+                    // Numbers, booleans and anything else Foundation boxes.
+                    total &+= 8
+                }
+            }
         }
+        return total
     }
 }
 

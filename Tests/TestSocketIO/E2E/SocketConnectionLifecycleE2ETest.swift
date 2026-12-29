@@ -19,6 +19,37 @@ private final class ConnectionOpenDelegate: NSObject, URLSessionWebSocketDelegat
 }
 
 final class SocketConnectionLifecycleE2ETest: XCTestCase {
+    /// The server ends the whole connection for a DISCONNECT ahead of its CONNECT
+    /// answer. The late session must be ended all the same.
+    func testLeavingAnUnansweredNamespaceKeepsTheOthersConnected() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let queue = DispatchQueue(label: "connection.unanswered.e2e")
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnects(false), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let slow = manager.socket(forNamespace: "/slow")
+        let left = expectation(description: "server ended the late session")
+        queue.sync {
+            root.on(clientEvent: .disconnect) { data, _ in XCTFail("connection lost: \(data)") }
+            root.on("slow-left") { data, _ in
+                XCTAssertEqual(data.first as? String, "client namespace disconnect")
+                left.fulfill()
+            }
+            root.on(clientEvent: .connect) { _, _ in
+                slow.connect()
+                slow.disconnect()
+            }
+            root.connect()
+        }
+        wait(for: [left], timeout: 10)
+        queue.sync {
+            XCTAssertEqual(root.status, .connected)
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+
     func testNativeSessionInvalidationIsReportedWhileConnectionStillOwnsSession() throws {
         let server = try TestServerProcess.start()
         defer { server.stop() }

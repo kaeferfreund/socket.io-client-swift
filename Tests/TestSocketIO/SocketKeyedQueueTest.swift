@@ -16,7 +16,7 @@ final class SocketKeyedQueueTest: XCTestCase {
                     reference.append((step, key))
                 case 5, 6:
                     let expected = reference.isEmpty ? nil : reference.removeFirst()
-                    XCTAssertEqual(queue.removeFirst(key: expected?.key), expected?.value)
+                    XCTAssertEqual(queue.removeFirst(), expected?.value)
                 case 7, 8:
                     guard let victim = reference.filter({ $0.key != nil }).randomElement(using: &random) else { break }
                     reference.removeAll { $0.value == victim.value }
@@ -53,8 +53,32 @@ final class SocketKeyedQueueTest: XCTestCase {
         _ = queue.remove(key: 2)
         XCTAssertNil(second)
         XCTAssertNotNil(first)
-        _ = queue.removeFirst(key: 1)
+        _ = queue.removeFirst()
         XCTAssertNil(first)
         XCTAssertEqual(queue.count, 1)
+    }
+
+    /// A packet that waits without a limit stays at the front while others come and go.
+    func testStorageStaysSmallBehindARetainedHead() {
+        var queue = SocketKeyedQueue<Int>()
+        queue.append(-1)
+        for i in 1...100_000 {
+            queue.append(i, key: i)
+            XCTAssertEqual(queue.remove(key: i), i)
+        }
+        XCTAssertEqual(queue.count, 1)
+        XCTAssertLessThan(Mirror(reflecting: Mirror(reflecting: queue).descendant("slots")!).children.count, 100)
+        XCTAssertEqual(queue.removeFirst(), -1)
+    }
+
+    func testARepeatedKeyKeepsEveryElementReachable() {
+        var queue = SocketKeyedQueue<Int>()
+        queue.append(1, key: 7)
+        queue.append(2)
+        queue.append(3, key: 7)
+        XCTAssertEqual(queue.remove(key: 7), 3)
+        XCTAssertEqual(queue.remove(key: 7), 1)
+        XCTAssertNil(queue.remove(key: 7))
+        XCTAssertEqual(queue.removeAll(), [2])
     }
 }

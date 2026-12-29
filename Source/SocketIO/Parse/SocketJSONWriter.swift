@@ -144,12 +144,24 @@ internal struct SocketJSONWriter {
 
     /// `%.17g`, which always round-trips.
     private static func seventeenDigits(_ value: Double) -> [UInt8] {
-        withVaList([value]) { arguments in
-            [UInt8](unsafeUninitializedCapacity: 32) { buffer, count in
+        let digits = withVaList([value]) { arguments in
+            [UInt8](unsafeUninitializedCapacity: 40) { buffer, count in
                 count = buffer.withMemoryRebound(to: CChar.self) {
                     Int(vsnprintf($0.baseAddress, $0.count, "%.17g", arguments))
                 }
             }
+        }
+        // `printf` follows the C locale of the app, which may have set one with
+        // another decimal separator. That is the only part JSON does not know.
+        guard let start = digits.firstIndex(where: { !isNumberByte($0) }) else { return digits }
+        return digits[..<start] + [UInt8(ascii: ".")] + digits[start...].drop { !isNumberByte($0) }
+    }
+
+    private static func isNumberByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"),
+             UInt8(ascii: "+"), UInt8(ascii: "e"): return true
+        default: return false
         }
     }
 

@@ -4,9 +4,10 @@ No public declaration was removed or changed. The behavior changes below follow 
 
 ### Security and stability
 
-- Fix two crashes a server could trigger with deeply nested JSON. Nested arrays of about 400 levels, which the default nesting limit of 512 permits, overflowed the stack of a dispatch worker thread, in Foundation's parser and in the step that puts binary attachments in place. Deep documents are now decoded on a thread with a sufficient stack, and the attachment step and the outgoing encoder keep their own stack.
+- Fix crashes a server could trigger with deeply nested JSON. Nested arrays of about 400 levels, which the default nesting limit of 512 permits, overflowed the stack of a dispatch worker thread, in Foundation's parser, in the step that puts binary attachments in place and in the result of an async acknowledgement. Deep documents are now decoded on a thread with a sufficient stack, and the other steps and the outgoing encoder keep their own stack.
 - Fix the crash of a manager or engine created with a URL that Foundation cannot take apart; connecting reports a configuration error instead.
 - Fix a crash when an acknowledgement was answered after its socket had been released.
+- Fix a data race between the first emits of a socket when they come from several threads.
 - Only `http`, `https`, `ws` and `wss` URLs can count as the same origin for credentials on a redirect.
 - Turning `.withCredentials` off replaces the cookie jar, so a response still in flight cannot store a cookie into the next session.
 
@@ -16,12 +17,14 @@ No public declaration was removed or changed. The behavior changes below follow 
 - An engine handshake that completes after `disconnect()` no longer opens the manager again.
 - `disconnect()` while the manager waits for its next reconnect attempt now reaches the sockets.
 - `SocketManager.connect()` does nothing while an attempt, including a reconnect attempt, is already in flight, as in JavaScript.
+- Leaving a namespace whose CONNECT the server has not answered no longer ends the whole connection. The server treats a DISCONNECT for such a namespace as a protocol violation, so it is sent once the answer arrives.
+- `SocketManager.disconnect()` followed by `connect()` on a socket in the same turn connects again.
 - The manager closes when the server has disconnected or refused its last active namespace, as in JavaScript.
 - A second CONNECT with a new session ID starts that session, and a CONNECT_ERROR for a connected namespace ends it. Before, the socket kept an old session or stayed `.connected` for good.
 - Events of a session the app has left are no longer buffered for the session it joins next on the same connection.
 - Packets, including heartbeats, continue over polling while a WebSocket upgrade is being probed. A slow candidate no longer delays them, which could end the connection with a ping timeout. Only the candidate itself can confirm the probe; any other answer keeps the connection on polling.
 - The heartbeat deadline includes the time the device sleeps, so a session the server gave up on during standby is detected at once after waking up.
-- A graceful close waits as long as queued packets make progress and gives up only after 30 seconds without any. Before, a fixed deadline lost queued packets on slow links.
+- A graceful close waits as long as queued packets make progress and gives up only after 30 seconds without any; a large WebSocket message gets additional time for its size. Before, a fixed deadline lost queued packets on slow links.
 - A long poll may stay silent for as long as the heartbeat allows. With a `pingInterval` of about a minute or more, Foundation's 60-second default ended healthy connections.
 - The outgoing WebSocket queue is unlimited by default, like in JavaScript. The previous defaults (16 MiB, 1024 batches, 4096 messages) ended the connection when an app sent a large burst. `SocketWebSocketOptions` still sets limits, and incoming messages stay limited to 16 MiB.
 - A WebSocket close code is reported ahead of the failed writes it caused.
@@ -35,11 +38,13 @@ No public declaration was removed or changed. The behavior changes below follow 
 - `once` handlers run once even when the event is dispatched again from inside a handler.
 - Server events named like a client event (`ping`, `reconnect`, …) no longer run handlers registered with `on(clientEvent:)`. Handlers registered with a string still receive both.
 - An event that asks for an acknowledgement no longer sets the connection state recovery offset, as in JavaScript.
-- `rawEmitView` and `SocketManager.emitAll` go through the retry queue when `.retries` is set, so they keep their order.
+- `rawEmitView` and `SocketManager.emitAll` go through the retry queue when `.retries` is set, so they keep their order. Like `emit`, they then need a finite `.ackTimeout` and otherwise report `.error`.
 - The retry queue no longer sends a packet twice within one session on connect, and sends nothing once the heartbeat has expired.
-- An outgoing listener that disconnects while the send buffer is being flushed leaves the remaining packets buffered.
+- An outgoing listener that ends the session stops the packet it was called for, and leaves the remaining packets buffered. Before, a listener that switched users could send the previous user's packet into the new session.
+- `disconnect()` and `connect()` from inside a `.connectError` or `.disconnect` listener keep the connection they start.
+- Removing a handler may release an object that removes handlers itself; this no longer blocks.
 - `emitWithAck(…).timingOut(after:)` withdraws a packet that was still buffered when its time ran out, as the newer timeout API already did.
-- Emits that cannot be encoded, and callers waiting without a timeout when the manager is released, now always get their acknowledgement settled.
+- Emits with an acknowledgement callback that cannot be encoded, and all callers still waiting when the manager is released, now always get their acknowledgement settled. `emitWithAck(…).timingOut(after:)` still reports an unencodable payload through `.error` only.
 - The CONNECT `auth` payload is encoded like every other packet: dates become ISO 8601 strings and non-finite numbers `null`.
 - Unpaired UTF-16 surrogates such as `"\ud83d"` in server JSON are decoded as U+FFFD instead of ending the connection with a parse error.
 - Add `SocketIOClient.removeAllListeners()`, which also removes the catch-all listeners that `removeAllHandlers()` keeps.

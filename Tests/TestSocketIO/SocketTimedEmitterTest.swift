@@ -649,26 +649,26 @@ final class SocketValueSnapshotTest: XCTestCase {
         let array = NSMutableArray(array: ["before"])
         let bytes = NSMutableData(data: Data([4, 0, 255]))
         let dictionary = NSMutableDictionary(dictionary: ["nested": array, "binary": bytes])
-        let snapshot = try SocketValueSnapshot(dictionary)
+        let snapshot = try SocketValueSnapshot([dictionary])
         array[0] = "after"
         bytes.setData(Data([99]))
         dictionary["added"] = true
-        let value = try XCTUnwrap(snapshot.value as? [String: Any])
+        let value = try XCTUnwrap(snapshot.values.first as? [String: Any])
         XCTAssertEqual(value["nested"] as? [String], ["before"])
         XCTAssertEqual(value["binary"] as? Data, Data([4, 0, 255]))
         XCTAssertNil(value["added"])
     }
 
     func testUnsupportedObjectsCannotCrossTheAsyncAckBoundary() {
-        XCTAssertThrowsError(try SocketValueSnapshot(NSObject()))
+        XCTAssertThrowsError(try SocketValueSnapshot([NSObject()]))
     }
 
     func testWireScalarAndEmptyContainerTypesRoundTrip() throws {
-        XCTAssertEqual(try SocketValueSnapshot(true).value as? Bool, true)
-        XCTAssertEqual(try SocketValueSnapshot(42).value as? Int, 42)
-        XCTAssertTrue(try SocketValueSnapshot(NSNull()).value is NSNull)
-        XCTAssertEqual(try SocketValueSnapshot([String]()).value as? [String], [])
-        XCTAssertNotNil(try SocketValueSnapshot([String: Any]()).value as? [String: Any])
+        XCTAssertEqual(try SocketValueSnapshot([true]).values.first as? Bool, true)
+        XCTAssertEqual(try SocketValueSnapshot([42]).values.first as? Int, 42)
+        XCTAssertTrue(try SocketValueSnapshot([NSNull()]).values.first is NSNull)
+        XCTAssertEqual(try SocketValueSnapshot([[String]()]).values.first as? [String], [])
+        XCTAssertNotNil(try SocketValueSnapshot([[String: Any]()]).values.first as? [String: Any])
     }
 }
 

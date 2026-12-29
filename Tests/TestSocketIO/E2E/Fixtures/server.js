@@ -423,6 +423,11 @@ io.of("/foo").on("connection", (socket) => {
   });
 });
 io.of("/asd").on("connection", () => {});
+// Answers its CONNECT late, so a client can leave before that.
+io.of("/slow").use((_socket, next) => { setTimeout(next, 300); });
+io.of("/slow").on("connection", (socket) => {
+  socket.on("disconnect", (reason) => io.of("/").emit("slow-left", reason));
+});
 io.of("/valid").on("connection", () => {});
 
 // JS parity: mirrors `server.of("/abc")` in the JS support server — emits the

@@ -224,6 +224,25 @@ class SocketAckManager {
         return Set(timedAcks.keys)
     }
 
+    /// Nothing can be answered any more: settles every caller, including those
+    /// that wait without a timeout. Caller MUST be on the owning queue.
+    func settleAll() {
+        lock.lock()
+        let timed = timedAcks, legacy = acks
+        timedAcks.removeAll()
+        acks.removeAll()
+        lock.unlock()
+
+        for entry in timed.values {
+            entry.timer?.cancel()
+            entry.callback(SocketAckError.disconnected, [])
+        }
+        for entry in legacy.values {
+            entry.timer?.cancel()
+            entry.callback([SocketAckStatus.noAck.rawValue])
+        }
+    }
+
     func clearTimedAcks(reason: SocketAckError, keeping: Set<Int> = [], only ids: Set<Int>? = nil) {
         lock.lock()
         let snapshot = timedAcks.filter { !keeping.contains($0.key) && (ids?.contains($0.key) ?? true) }

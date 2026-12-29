@@ -662,3 +662,21 @@ extension SocketPollingCloseTest {
         }
     }
 }
+
+extension SocketPollingCloseTest {
+    /// One interval without progress is enough, not two.
+    func testAStalledPollingCloseIsGivenUpAfterOneInterval() {
+        connect()
+        let sent = expectation(description: "post started")
+        let stopped = expectation(description: "cancelled")
+        fixture.observePosts { _ in sent.fulfill() }
+        fixture.observeStops { method in if method == "POST" { stopped.fulfill() } }
+        engine.engineQueue.sync { engine.retirementDeadline = 1 }
+        engine.write("first", withType: .message, withData: [])
+        wait(for: [sent], timeout: 5)
+        let start = Date()
+        engine.disconnect(reason: "io client disconnect")
+        wait(for: [stopped], timeout: 5)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.8)
+    }
+}

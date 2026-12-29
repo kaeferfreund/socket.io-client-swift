@@ -8,6 +8,8 @@ internal protocol EngineWebSocketTransport: AnyObject {
     var isWritable: Bool { get }
     /// Messages that left this transport so far; tells a slow link from a stalled one.
     var sentMessageCount: UInt64 { get }
+    /// Size of the message being sent. Foundation does not say how much of it is out.
+    var bytesInFlight: Int { get }
     func connect()
     func sendBatch(_ messages: [EngineWebSocketMessage], completion: @escaping (Result<Void, Error>) -> Void)
     func close(code: Int, reason: Data?)
@@ -16,6 +18,7 @@ internal protocol EngineWebSocketTransport: AnyObject {
 
 extension EngineWebSocketTransport {
     var sentMessageCount: UInt64 { 0 }
+    var bytesInFlight: Int { 0 }
 }
 
 internal enum EngineWebSocketMessage: Equatable {

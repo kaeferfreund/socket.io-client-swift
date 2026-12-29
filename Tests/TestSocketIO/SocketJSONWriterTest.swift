@@ -129,4 +129,14 @@ final class SocketJSONWriterTest: XCTestCase {
             }
         }
     }
+
+    func testNumbersDoNotDependOnTheLocaleOfTheApp() throws {
+        let previous = String(cString: setlocale(LC_NUMERIC, nil))
+        defer { _ = setlocale(LC_NUMERIC, previous) }
+        XCTAssertNotNil(setlocale(LC_NUMERIC, "de_DE.UTF-8"))
+        let data: [Any] = ["price", 1.5]
+        let packet = try SocketPacket.packetFromEmit(data, id: -1, nsp: "/", ack: false).encodedPacketString()
+        let foundation = try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
+        XCTAssertEqual(packet, "2" + String(decoding: foundation, as: UTF8.self))
+    }
 }

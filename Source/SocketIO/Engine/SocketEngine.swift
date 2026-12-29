@@ -38,6 +38,7 @@ open class SocketEngine: NSObject,
     /// The queue that all engine actions take place on.
     public let engineQueue = DispatchQueue(label: "com.socketio.engineHandleQueue")
     private let engineQueueKey = DispatchSpecificKey<Bool>()
+    internal var isOnEngineQueue: Bool { DispatchQueue.getSpecific(key: engineQueueKey) != nil }
     private var generation: UInt64 = 0
     internal private(set) var webSocketTransport: EngineWebSocketTransport?
     internal var webSocketTransportFactory: ((URLRequest) -> EngineWebSocketTransport)?
@@ -235,6 +236,9 @@ open class SocketEngine: NSObject,
     /// Changes with every ping and with the end of the connection.
     private var heartbeatToken: UInt64 = 0
     private var heartbeatWork: DispatchWorkItem?
+    /// `DispatchTime` stands still during sleep, so `heartbeatWork` alone would
+    /// notice an expired session only after the rest of its interval.
+    private var heartbeatWakeWork: DispatchWorkItem?
     private var pingInterval: Int?
     private var pingTimeout = 0
 
@@ -246,21 +250,32 @@ open class SocketEngine: NSObject,
 
     /// Run by `_connect()` once the previous connection is closed and before
     /// the next one starts, so its owner can tell the callbacks of both apart.
+    /// Guarded, because a subclass may report from a queue of its own.
     private var attemptWillStart: (() -> Void)?
+    private let attemptLock = NSLock()
 
     /// Must be called before `connect()`.
     internal func prepareAttempt(_ willStart: @escaping () -> Void) {
-        engineQueue.socketAsync { self.attemptWillStart = willStart }
+        engineQueue.socketAsync {
+            self.attemptLock.lock()
+            self.attemptWillStart = willStart
+            self.attemptLock.unlock()
+        }
+    }
+
+    /// Returns what has to run before the prepared attempt starts, once.
+    internal func takePreparedAttempt() -> (() -> Void)? {
+        attemptLock.lock()
+        defer { attemptLock.unlock() }
+        let willStart = attemptWillStart
+        attemptWillStart = nil
+        return willStart
     }
 
     /// Must be called after `connect()`. A subclass may replace `connect()`
     /// without calling super; its attempt starts here then.
     internal func startPreparedAttempt() {
-        engineQueue.socketAsync {
-            let willStart = self.attemptWillStart
-            self.attemptWillStart = nil
-            willStart?()
-        }
+        engineQueue.socketAsync { self.takePreparedAttempt()?() }
     }
 
     private static func isSecureScheme(_ url: URL) -> Bool {
@@ -417,11 +432,16 @@ open class SocketEngine: NSObject,
         for pending in pendingProbes { pending.completion?() }
     }
 
+    /// The slowest link on which a retiring transport still finishes a message.
+    internal static let slowestBytesPerSecond = 16 * 1024.0
+
     /// Aborts a retiring transport once a whole `interval` passed without a
-    /// single message leaving it.
+    /// single message leaving it. A large message gets the time it needs on a
+    /// slow link on top.
     private static func abortWhenStalled(_ transport: EngineWebSocketTransport, on queue: DispatchQueue,
                                          after interval: TimeInterval, sent: UInt64, unless settled: SocketFlag) {
-        queue.socketAsyncAfter(deadline: .now() + interval) {
+        let allowance = interval + Double(transport.bytesInFlight) / slowestBytesPerSecond
+        queue.socketAsyncAfter(deadline: .now() + allowance) {
             guard !settled.isSet else { return }
             let now = transport.sentMessageCount
             guard now != sent else { return transport.abort() }
@@ -474,9 +494,7 @@ open class SocketEngine: NSObject,
             // instead of deferring a close that would never run.
             closeAfterUpgradeSettled(overPolling: polling)
         }
-        let willStart = attemptWillStart
-        attemptWillStart = nil
-        willStart?()
+        takePreparedAttempt()?()
 
         DefaultSocketLogger.Logger.log("Starting engine. Server: \(SocketLogRedaction.url(url))", type: SocketEngine.logType)
         DefaultSocketLogger.Logger.log("Handshaking", type: SocketEngine.logType)
@@ -942,6 +960,8 @@ open class SocketEngine: NSObject,
     private func cancelHeartbeat() {
         heartbeatWork?.cancel()
         heartbeatWork = nil
+        heartbeatWakeWork?.cancel()
+        heartbeatWakeWork = nil
         heartbeatLock.lock()
         heartbeatToken &+= 1
         heartbeatDeadline = nil
@@ -949,17 +969,18 @@ open class SocketEngine: NSObject,
     }
 
     private func checkPings() {
-        heartbeatLock.lock()
-        let expired = heartbeatExpired
-        heartbeatLock.unlock()
-        guard connected, !closed, !expired else { return }
-        cancelHeartbeat()
+        guard connected, !closed else { return }
         let interval = DispatchTimeInterval.milliseconds((pingInterval ?? 25_000) + pingTimeout)
-        let deadline = (heartbeatNow() + interval).uptimeNanoseconds
+        // One step: an emit on another thread may find the heartbeat expired at
+        // any time, and the close it queues for that token must not be missed.
         heartbeatLock.lock()
-        heartbeatDeadline = deadline
+        guard !heartbeatExpired else { return heartbeatLock.unlock() }
+        heartbeatToken &+= 1
         let token = heartbeatToken
+        heartbeatDeadline = (_heartbeatNow() + interval).uptimeNanoseconds
         heartbeatLock.unlock()
+        heartbeatWork?.cancel()
+        heartbeatWakeWork?.cancel()
         let attempt = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.generation == attempt,
@@ -971,6 +992,13 @@ open class SocketEngine: NSObject,
         }
         heartbeatWork = work
         engineQueue.socketAsyncAfter(deadline: .now() + interval, execute: work)
+        // The wall clock can be set, so this one only asks.
+        let wakeWork = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isCurrentHeartbeat(token) else { return }
+            _ = self.hasPingExpired
+        }
+        heartbeatWakeWork = wakeWork
+        engineQueue.asyncAfter(wallDeadline: .now() + interval, execute: wakeWork)
     }
 
     public var hasPingExpired: Bool {
@@ -1507,19 +1535,31 @@ private final class RetiringPollingSender {
 
     /// Bounds a stalled POST, both one that was already in flight when the engine
     /// closed and those this sender starts itself.
-    func watchForStall(lastSent: Int64 = -1, lastIndex: Int = -1) {
-        let queue = self.queue
-        queue.socketAsyncAfter(deadline: .now() + stallLimit) {
-            guard !self.finished else { return }
-            let check = SocketUncheckedSendableBox { (sent: Int64) in
-                guard !self.finished else { return }
+    func watchForStall() {
+        measureProgress { sent in self.watchForStall(lastSent: sent, lastIndex: self.index) }
+    }
+
+    private func watchForStall(lastSent: Int64, lastIndex: Int) {
+        // Not retained by the timer: the barrier or the running task does that
+        // for as long as there is something to send.
+        queue.socketAsyncAfter(deadline: .now() + stallLimit) { [weak self] in
+            guard let self = self else { return }
+            self.measureProgress { sent in
                 guard sent != lastSent || self.index != lastIndex else { return self.finish(cancelling: true) }
                 self.watchForStall(lastSent: sent, lastIndex: self.index)
             }
-            self.session.getAllTasks { tasks in
-                let sent = tasks.reduce(Int64(0)) { $0 &+ $1.countOfBytesSent }
-                queue.socketAsync { check.value(sent) }
-            }
+        }
+    }
+
+    private func measureProgress(_ body: @escaping (Int64) -> Void) {
+        guard !finished else { return }
+        let queue = self.queue
+        let check = SocketUncheckedSendableBox { (sent: Int64) in
+            if !self.finished { body(sent) }
+        }
+        session.getAllTasks { tasks in
+            let sent = tasks.reduce(Int64(0)) { $0 &+ $1.countOfBytesSent }
+            queue.socketAsync { check.value(sent) }
         }
     }
 

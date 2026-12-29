@@ -901,7 +901,6 @@ final class SocketReentrancyTest: XCTestCase {
         }
         queue.sync {}
         queue.sync {
-            slow.disconnect()
             manager.connectSocket(slow, withPayload: ["token": "new"])
             (manager.engine as? MockEngine)?.onWrite = { packet, _ in
                 guard packet.hasPrefix("0/slow,") else { return }
@@ -911,6 +910,20 @@ final class SocketReentrancyTest: XCTestCase {
         }
         manager.engineDidClose(reason: "transport error")
         wait(for: [rejoined], timeout: 5)
+
+        // The same after the server has accepted it.
+        manager.parseEngineMessage(#"0/slow,{"sid":"new"}"#)
+        let again = expectation(description: "joined after a drop")
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            (manager.engine as? MockEngine)?.onWrite = { packet, _ in
+                guard packet.hasPrefix("0/slow,") else { return }
+                XCTAssertEqual(packet, #"0/slow,{"token":"new"}"#)
+                again.fulfill()
+            }
+        }
+        manager.engineDidClose(reason: "transport error")
+        wait(for: [again], timeout: 5)
     }
 
     func testAListenerCanConnectAgainWhenTheAuthProviderFails() {

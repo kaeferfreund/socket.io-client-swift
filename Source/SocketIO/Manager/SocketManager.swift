@@ -341,7 +341,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
     private var _config: SocketIOClientConfiguration
     internal var currentReconnectAttempt = 0
-    private var pendingConnectPayloads = [String: [String: Any]]()
+    private var requestedPayloads = [String: [String: Any]]()
     private var reconnecting = false
     /// The pending backoff timer of the reconnect loop (JS `Manager.reconnect()`'s
     /// `setTimeoutFn`). Cancelled by `disconnect()` and by a successful open.
@@ -525,11 +525,11 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // The socket expects the server's reply even when it was joined
         // without `connect()` (no `active`, not `.connecting`).
         socket.willRequestNamespace()
-        // Until the server has answered, a new connection joins with this payload.
+        // Every new connection joins with the payload of the latest request.
         if let payload = payload {
-            pendingConnectPayloads[socket.nsp] = payload
+            requestedPayloads[socket.nsp] = payload
         } else {
-            pendingConnectPayloads.removeValue(forKey: socket.nsp)
+            requestedPayloads.removeValue(forKey: socket.nsp)
         }
         guard status == .connected else {
             DefaultSocketLogger.Logger.log("Tried connecting socket when engine isn't open. Connecting",
@@ -694,7 +694,6 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         guard let pending = pendingJoins[packet.nsp], pending.abandoned else {
             if isAnswer {
                 slowNamespaces.remove(packet.nsp)
-                pendingConnectPayloads.removeValue(forKey: packet.nsp)
                 joinWasAnswered(for: packet.nsp)
             }
             else if leftSessions.contains(packet.nsp) { return }
@@ -844,7 +843,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         if removeFromManager, nsps[socket.nsp] === socket {
             nsps.removeValue(forKey: socket.nsp)
         }
-        pendingConnectPayloads.removeValue(forKey: socket.nsp)
+        requestedPayloads.removeValue(forKey: socket.nsp)
         // Only a namespace the server has confirmed: it treats a DISCONNECT for
         // any other as a protocol violation and closes the whole connection. An
         // unanswered join is left when its answer arrives.
@@ -1072,7 +1071,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             // Resolve the auth payload, then call `writeConnectPacket` directly
             // (NOT `connectSocket`, which would re-enter `resolveConnectPayload`
             // and double-invoke the provider).
-            let pending = pendingConnectPayloads[socket.nsp] ?? socket.connectPayload
+            let pending = requestedPayloads[socket.nsp] ?? socket.connectPayload
             socket.resolveConnectPayload(explicit: pending) { [weak self, weak socket] resolved in
                 guard let self = self, let socket = socket else { return }
                 self.writeConnectPacket(socket, withPayload: resolved)
@@ -1347,7 +1346,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// - returns: The socket removed, if it was owned by the manager.
     @discardableResult
     open func removeSocket(_ socket: SocketIOClient) -> SocketIOClient? {
-        pendingConnectPayloads.removeValue(forKey: socket.nsp)
+        requestedPayloads.removeValue(forKey: socket.nsp)
         let removed = nsps.removeValue(forKey: socket.nsp)
         // Nothing can reach a socket the manager does not know.
         removed?.settleWaitingCallers()

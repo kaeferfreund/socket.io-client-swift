@@ -173,7 +173,9 @@ Whichever applicable deadline expires first ends the operation.
 The JavaScript client's XHR polling transport has the same configurable timeout
 concept, measured in **milliseconds**; Swift uses **seconds**. Native defaults
 are deliberately preserved when the option is omitted: 60 seconds without new
-data and Foundation's seven-day resource timeout. This differs from JavaScript's
+data and Foundation's seven-day resource timeout. A long poll is the exception: it
+may stay silent for as long as the server's heartbeat allows, so a `pingInterval`
+of a minute or more does not end it. This differs from JavaScript's
 unset/zero XHR timeout. Swift requires a positive finite value and does not use
 zero or infinity to disable Foundation timeouts. See Apple's
 [request timeout](https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforrequest)
@@ -183,9 +185,12 @@ definitions. Addresses upstream `socketio/socket.io-client-swift#681`.
 ## Resource limits
 
 `.webSocketOptions(SocketWebSocketOptions(...))` configures complete incoming
-message size and outgoing queue bounds. Defaults are 16 MiB per incoming message,
-16 MiB of retained outgoing payload, 1024 batches and 4096 outgoing messages.
-Zero-length messages still count. Every limit must be positive. Limits are
+message size and outgoing queue bounds. An incoming message may have 16 MiB by
+default. The outgoing queue is unlimited by default, like the JavaScript client's;
+up to 18.0.0 it was limited to 16 MiB, 1024 batches and 4096 messages, which ended
+the connection on a large burst. Set `maximumPendingBytes`, `maximumPendingBatches`
+or `maximumPendingMessages` to bound it. Zero-length messages still count. Every
+limit must be positive. Limits are
 independent of Engine.IO's polling `maxPayload`. Queue overflow is surfaced as a
 transport failure rather than silently dropping a nonvolatile application packet.
 

@@ -135,3 +135,8 @@ socket.on("question") { data, ack in
     ack.with("received")
 }
 ```
+
+An event is acknowledged once. When several handlers answer, only the first call sends.
+Answer while the connection the event came from is still open: after a reconnect the
+server no longer waits for the answer, so it is not sent and an `.error` client event
+reports it.

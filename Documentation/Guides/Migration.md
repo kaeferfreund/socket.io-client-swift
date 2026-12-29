@@ -2,6 +2,20 @@
 
 [Documentation index](../README.md) · [Project overview](../../README.md)
 
+## Updating within 18.x
+
+The version after 18.0.0 changes no declaration, but some behavior now follows the
+JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has the full list:
+
+- Only the first `ack.with(_:)` for an event sends an answer.
+- An `ack.with(_:)` after a reconnect is not sent and is reported as `.error`.
+- `SocketManager.connect()` during a reconnect attempt no longer starts another one.
+- Handlers of `on(clientEvent: .ping)` and other client events no longer run for server
+  events with the same name.
+- Options omitted from a new `manager.config` return to their defaults.
+- The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
+  if you relied on it.
+
 ## Migrating from 17.x to 18
 
 The main breaking change in 18.0: configured `.cookies(...)` are scoped like a browser

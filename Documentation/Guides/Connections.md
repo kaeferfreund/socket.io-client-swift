@@ -161,6 +161,11 @@ socket.disconnect()
 ```
 
 does not immediately start an automatic reconnect. Call connect() again when you want to rejoin.
+Calling both in the same turn is safe: the old connection is closed and the new one
+does not receive anything that belonged to it.
+
+The time a device sleeps counts towards the heartbeat deadline. After waking up, a
+connection the server has given up on is closed with `ping timeout` and reconnects.
 
 ## Connection State Recovery
 

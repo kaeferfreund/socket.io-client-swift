@@ -96,3 +96,22 @@ in `SocketParserOptions`. A Thread Sanitizer run and a
 `-strict-concurrency=complete` warning ratchet are now CI jobs, and fixture
 dependencies are pinned with a committed lockfile; device and simulator
 validation remains an open gate.
+
+The full review of 2026-12-29 closed further lifecycle differences (see the
+changelog). Where this client still differs on purpose:
+
+- A socket whose outgoing listener disconnects while the send buffer is flushed
+  gets no `connect` after its `disconnect`. JS emits both, in that order.
+- A packet of the retry queue that was sent in the current session, by a listener
+  that ran just before CONNECT was handled completely, is not sent again. JS sends
+  it twice.
+- `once` handlers run once even when the same event is dispatched from inside a
+  handler.
+- An acknowledgement is bound to the session its event came from. JS sends a late
+  answer into the next session, where the ID may belong to another event.
+- Events of a session the app has left are dropped. JS buffers them for the
+  session joined next on the same connection.
+- A graceful close gives up after 30 seconds without any progress. JS waits
+  without a limit.
+- Escaped unpaired surrogates are decoded as U+FFFD, because a Swift `String`
+  cannot hold them.

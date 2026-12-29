@@ -98,11 +98,11 @@ final class SocketPacketEncoderTest: XCTestCase {
         XCTAssertEqual(try packet.encodedPacketString(), "1/woot,")
 
         let socket = manager.socket(forNamespace: "/woot")
-        manager.disconnectSocket(socket)
+        manager.handleQueue.sync { manager.disconnectSocket(socket) }
         drain()
         XCTAssertNil(engine.sentPackets.last, "the server knows no session to leave")
         socket.setTestStatus(.connected)
-        manager.disconnectSocket(socket)
+        manager.handleQueue.sync { manager.disconnectSocket(socket) }
         drain()
 
         XCTAssertEqual(engine.sentPackets.last?.0, "1/woot,")

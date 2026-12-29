@@ -104,8 +104,9 @@ target = http.createServer(handle);
 origin.on('upgrade', upgrade);
 target.on('upgrade', upgrade);
 
-target.listen(0, () => {
-  origin.listen(0, () => {
+// Not on all addresses: another program may own the same port on 127.0.0.1.
+target.listen(0, '127.0.0.1', () => {
+  origin.listen(0, '127.0.0.1', () => {
     console.log(`READY port=${origin.address().port} secret=0123456789abcdef`);
   });
 });

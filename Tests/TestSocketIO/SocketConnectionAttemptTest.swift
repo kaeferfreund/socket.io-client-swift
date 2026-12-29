@@ -28,7 +28,7 @@ final class SocketConnectionAttemptTest: XCTestCase {
     private var events = [String]()
 
     override func tearDown() {
-        manager.disconnect()
+        queue.sync { manager.disconnect() }
         settle()
         manager = nil; engine = nil; transports = []; events = []
         super.tearDown()
@@ -86,7 +86,7 @@ final class SocketConnectionAttemptTest: XCTestCase {
             XCTAssertEqual(socket.status, .connected)
             XCTAssertEqual(manager.status, .connected)
             XCTAssertEqual(socket.sid, "two")
-            manager.disconnect(); settle()
+            queue.sync { manager.disconnect() }; settle()
         }
     }
 

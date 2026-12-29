@@ -29,8 +29,8 @@ final class SocketPacketDiagnosticsTest: XCTestCase {
         let connect = SocketPacket(type: .connect, data: [NSObject()], nsp: "/manual")
         XCTAssertThrowsError(try connect.encodedPacketString())
         XCTAssertEqual(connect.packetString, "0/manual,")
-        XCTAssertEqual(logger.entries.count, 2)
-        XCTAssertTrue(logger.entries.allSatisfy { $0.contains("encodedPacketString()") })
+        // The logger is global: connections of earlier tests may still report their end.
+        XCTAssertEqual(logger.entries.filter { $0.contains("encodedPacketString()") }.count, 2)
     }
 
     func testFoundationScalarNormalizationHonorsBinaryPolicyAndByteBudget() throws {

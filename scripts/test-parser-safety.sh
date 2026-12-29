@@ -79,6 +79,7 @@ SWIFT
 swiftc -swift-version 6 "$TMP/Shims.swift" \
     "$ROOT/Source/SocketIO/Parse/SocketParsable.swift" \
     "$ROOT/Source/SocketIO/Parse/SocketPacket.swift" \
+    "$ROOT/Source/SocketIO/Parse/SocketJSONWriter.swift" \
     "$ROOT/Source/SocketIO/Client/SocketReservedEvent.swift" \
     "$TMP/main.swift" -o "$TMP/probe"
 "$TMP/probe"

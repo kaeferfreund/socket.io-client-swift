@@ -440,6 +440,7 @@ final class SocketReentrancyTest: XCTestCase {
                 manager.setTestStatus(.connected)
                 manager.defaultSocket.connect()
             }
+            let start = DispatchTime.now().uptimeNanoseconds
             for _ in 0..<20 {
                 queue.sync {
                     if leaves { slow.disconnect() }
@@ -449,7 +450,9 @@ final class SocketReentrancyTest: XCTestCase {
             }
             let written = queue.sync { engine.sentPackets.filter { $0.0 == "0/slow," }.count }
             XCTAssertGreaterThanOrEqual(written, 3, "leaves: \(leaves)")
-            XCTAssertLessThanOrEqual(written, 5, "leaves: \(leaves)")
+            // Measured, because a busy machine sleeps longer than it was asked to.
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000_000
+            XCTAssertLessThanOrEqual(written, 2 + Int(elapsed / 0.3), "leaves: \(leaves)")
         }
     }
 

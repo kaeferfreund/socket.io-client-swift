@@ -753,9 +753,10 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         let resolution = connectResolution
         handleClientEvent(.error, data: [message])
         guard connectGeneration == attempt, connectResolution == resolution else { return }
-        abortPendingConnect()
-        // An earlier CONNECT may still wait to be written, or for its answer.
+        // An earlier CONNECT may still wait to be written, or for its answer. First,
+        // because a `.statusChange` listener may connect again.
         (manager as? SocketManager)?.leavePendingJoin(of: nsp)
+        abortPendingConnect()
     }
 
     /// Retires the in-flight CONNECT payload resolution: a provider result

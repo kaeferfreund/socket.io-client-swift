@@ -822,6 +822,121 @@ final class SocketReentrancyTest: XCTestCase {
         }
     }
 
+    /// The same request was written twice. Only one of its two sessions can be
+    /// left; the other would still receive the events of its rooms.
+    func testTwoSessionsOfOneUserEndBeforeTheNextUserJoins() {
+        for leavesFirst in [false, true] {
+            let (manager, engine, slow) = makeOverdueNamespace()
+            queue.sync { slow.connect(withPayload: ["token": "old"]) }
+            manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+            if leavesFirst {
+                queue.sync {
+                    engine.holdsCompletions = true
+                    slow.disconnect()
+                }
+            }
+            manager.parseEngineMessage(#"0/slow,{"sid":"two"}"#)
+            queue.sync {
+                XCTAssertEqual(engine.disconnectReasons, [])
+                if !leavesFirst { slow.disconnect() }
+                engine.finishWrites()
+            }
+            queue.sync { slow.connect(withPayload: ["token": "new"]) }
+            queue.sync {}
+            queue.sync {
+                XCTAssertEqual(engine.disconnectReasons, ["transport error"], "leaves first: \(leavesFirst)")
+                XCTAssertFalse(engine.sentPackets.contains { $0.0.contains("new") })
+            }
+        }
+    }
+
+    /// The second answer to an earlier request comes when the namespace is not
+    /// joined and the auth provider of the next user works.
+    func testAnAnswerThatIsLeftOverDoesNotJoinTheNextUser() {
+        let (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync { slow.connect(withPayload: ["token": "old"]) }
+        manager.parseEngineMessage(#"4/slow,{"message":"refused"}"#)
+        queue.sync {
+            slow.setAuth { _ in }
+            slow.connect()
+            slow.emit("private")
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        queue.sync {
+            XCTAssertNotEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, ["transport error"])
+        }
+    }
+
+    func testCredentialsThatDifferOnlyInNormalizationAreNotTheSame() {
+        let (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync {
+            slow.disconnect()
+            slow.connect(withPayload: ["token": "\u{e9}"])
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        XCTAssertEqual(queue.sync { engine.disconnectReasons }, ["transport error"])
+
+        let manager2 = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine2 = MockEngine()
+        manager2.engine = engine2
+        let other = manager2.socket(forNamespace: "/slow")
+        queue.sync {
+            manager2.setTestStatus(.connected)
+            manager2.defaultSocket.connect()
+            other.connect(withPayload: ["token": "\u{e9}"])
+            other.connect(withPayload: ["token": "e\u{301}"])
+        }
+        manager2.parseEngineMessage(#"0/slow,{"sid":"composed"}"#)
+        XCTAssertNotEqual(queue.sync { other.status }, .connected)
+    }
+
+    func testANewConnectionUsesThePayloadGivenToTheManager() {
+        let manager = OwnEngineManager(socketURL: url, config: [.handleQueue(queue), .reconnectWait(0)])
+        let slow = manager.socket(forNamespace: "/slow")
+        let rejoined = expectation(description: "joined again")
+        queue.sync {
+            manager.defaultSocket.connect()
+            slow.connect(withPayload: ["token": "old"])
+        }
+        queue.sync {}
+        queue.sync {
+            slow.disconnect()
+            manager.connectSocket(slow, withPayload: ["token": "new"])
+            (manager.engine as? MockEngine)?.onWrite = { packet, _ in
+                guard packet.hasPrefix("0/slow,") else { return }
+                XCTAssertEqual(packet, #"0/slow,{"token":"new"}"#)
+                rejoined.fulfill()
+            }
+        }
+        manager.engineDidClose(reason: "transport error")
+        wait(for: [rejoined], timeout: 5)
+    }
+
+    func testAListenerCanConnectAgainWhenTheAuthProviderFails() {
+        struct Refused: Error {}
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        let retried = expectation(description: "connected without the provider")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.setAuth { () async throws -> [String: Any]? in throw Refused() }
+            slow.on(clientEvent: .statusChange) { [unowned slow] _, _ in
+                guard slow.status == .notConnected else { return }
+                slow.clearAuth()
+                slow.connect()
+                retried.fulfill()
+            }
+            slow.connect()
+        }
+        wait(for: [retried], timeout: 5)
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        queue.sync { XCTAssertEqual(slow.status, .connected) }
+    }
+
     func testAManagerWithItsOwnConnectReceivesAgainAfterALateAnswer() {
         let manager = OwnEngineManager(socketURL: url, config: [.handleQueue(queue), .reconnectWait(0), .connectTimeout(0.05)])
         let slow = manager.socket(forNamespace: "/slow")

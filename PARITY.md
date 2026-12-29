@@ -119,7 +119,9 @@ changelog). Where this client still differs on purpose:
 - After that time an answer may belong to either CONNECT. The client uses none of them
   and opens a new connection for all namespaces, on which it sends only the latest
   CONNECT. JS uses the first answer. After that the namespace waits for its answers
-  without a limit until one is used, so this does not repeat. Set a longer
+  without a limit until one is used, so this does not repeat. When the server has accepted
+  the same request twice, the next join after leaving also opens a new connection, because a
+  DISCONNECT ends only one of the two sessions. Set a longer
   `connectTimeout` for a server that needs more time to authenticate; with
   `.infinity` namespaces use 20 seconds.
 - A CONNECT waits until the server has read the DISCONNECT of the same namespace: over

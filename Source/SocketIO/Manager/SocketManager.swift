@@ -147,16 +147,19 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     private var lastLeave: UInt64 = 0
     /// CONNECTs of a namespace that wait for an answer on the current connection.
     private struct UnansweredConnects {
-        /// All that an answer may belong to. An answer the client could not assign
-        /// leaves them unchanged.
-        var packets = [String]()
-        var count = 0
-        /// Such an answer has opened a session nobody uses.
+        let packet: String
+        /// Another one was written with a different request.
+        var differ = false
+        var count = 1
+        /// An answer the client could not assign has opened a session nobody uses.
         var hasOpenSession = false
-        var differ: Bool { packets.contains { $0 != packets[0] } }
     }
     /// By namespace. There is more than one after a deadline has let the next through.
     private var unansweredConnects = [String: UnansweredConnects]()
+    /// Namespaces with a session on the server that a DISCONNECT cannot reach: the
+    /// server accepted two CONNECTs and ends only the later session. The other one
+    /// keeps its rooms, and its events, until the connection ends.
+    private var orphanedSessions = Set<String>()
     /// Namespaces that made the manager connect again, because an answer came after
     /// the deadline. Their next CONNECT waits for the answer without one, or a slow
     /// server and an app that retries with fresh tokens would repeat this for ever.
@@ -522,15 +525,16 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // The socket expects the server's reply even when it was joined
         // without `connect()` (no `active`, not `.connecting`).
         socket.willRequestNamespace()
+        // Until the server has answered, a new connection joins with this payload.
+        if let payload = payload {
+            pendingConnectPayloads[socket.nsp] = payload
+        } else {
+            pendingConnectPayloads.removeValue(forKey: socket.nsp)
+        }
         guard status == .connected else {
             DefaultSocketLogger.Logger.log("Tried connecting socket when engine isn't open. Connecting",
                                            type: SocketManager.logType)
 
-            if let payload = payload {
-                pendingConnectPayloads[socket.nsp] = payload
-            } else {
-                pendingConnectPayloads.removeValue(forKey: socket.nsp)
-            }
             connect()
             return
         }
@@ -585,14 +589,20 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     private func join(_ nsp: String, with packet: String) {
         if var pending = pendingJoins[nsp], !pending.overdue {
             // The same request again can use the answer that is on its way.
-            pending.abandoned = pending.packet != packet
+            pending.abandoned = pending.packet.map { !$0.isSameRequest(as: packet) } ?? true
             pending.next = packet
             pendingJoins[nsp] = pending
             return
         }
+        if orphanedSessions.contains(nsp) { return connectAgain(for: nsp) }
         awaitAnswer(PendingJoin(packet: packet), for: nsp)
-        unansweredConnects[nsp, default: UnansweredConnects()].packets.append(packet)
-        unansweredConnects[nsp]?.count += 1
+        if var connects = unansweredConnects[nsp] {
+            connects.count += 1
+            connects.differ = connects.differ || !connects.packet.isSameRequest(as: packet)
+            unansweredConnects[nsp] = connects
+        } else {
+            unansweredConnects[nsp] = UnansweredConnects(packet: packet)
+        }
         engine?.send(packet, withData: [])
     }
 
@@ -630,15 +640,16 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         for pending in pendingJoins.values { pending.deadline?.cancel() }
         pendingJoins.removeAll()
         unansweredConnects.removeAll()
+        orphanedSessions.removeAll()
         leftSessions.removeAll()
     }
 
     /// Whether a packet for `nsp` may belong to a session with other credentials
     /// than the app has asked for last: CONNECTs that differ are unanswered, or one
-    /// is although the app has left the session that answered the same request.
+    /// is although the app has not written any since the last answer.
     private func isOfUncertainSession(_ nsp: String) -> Bool {
         guard let connects = unansweredConnects[nsp] else { return false }
-        return connects.differ || (leftSessions.contains(nsp) && pendingJoins[nsp]?.packet == nil)
+        return connects.differ || (pendingJoins[nsp]?.packet == nil && nsps[nsp]?.status != .connected)
     }
 
     /// Only a new connection, with a single CONNECT, tells whose session it is. JS
@@ -646,20 +657,26 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// connection and the server is told once every CONNECT is answered.
     private func handleUncertainAnswer(_ packet: SocketPacket) {
         let nsp = packet.nsp
-        if nsps[nsp]?.shouldJoinOnOpen == true {
-            DefaultSocketLogger.Logger.log("Late answer for \(nsp), connecting again", type: SocketManager.logType)
-            slowNamespaces.insert(nsp)
-            return failAttempt()
-        }
+        if nsps[nsp]?.shouldJoinOnOpen == true { return connectAgain(for: nsp) }
         guard var connects = unansweredConnects[nsp] else { return }
         connects.count -= 1
-        // A DISCONNECT that is still on its way ends this session as well.
+        // A DISCONNECT that is still on its way ends this session, not the earlier.
         let isLeaving = pendingJoins[nsp].map { $0.packet == nil } ?? false
-        if packet.opensSession, !isLeaving { connects.hasOpenSession = true }
+        if packet.opensSession {
+            if isLeaving || connects.hasOpenSession { orphanedSessions.insert(nsp) }
+            connects.hasOpenSession = !isLeaving
+        }
         unansweredConnects[nsp] = connects.count > 0 ? connects : nil
         guard connects.count == 0, !isLeaving else { return }
         pendingJoins.removeValue(forKey: nsp)?.deadline?.cancel()
         if connects.hasOpenSession { endSession(of: nsp) }
+    }
+
+    /// Ends the connection, because the state of `nsp` on the server is unknown.
+    private func connectAgain(for nsp: String) {
+        DefaultSocketLogger.Logger.log("Unclear sessions of \(nsp), connecting again", type: SocketManager.logType)
+        slowNamespaces.insert(nsp)
+        failAttempt()
     }
 
     /// Hands a packet to its socket, unless it belongs to a join the app has left.
@@ -672,10 +689,12 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         if isAnswer, let connects = unansweredConnects[packet.nsp] {
             unansweredConnects[packet.nsp]?.count -= 1
             if connects.count == 1 { unansweredConnects.removeValue(forKey: packet.nsp) }
+            if packet.opensSession, nsps[packet.nsp]?.status == .connected { orphanedSessions.insert(packet.nsp) }
         }
         guard let pending = pendingJoins[packet.nsp], pending.abandoned else {
             if isAnswer {
                 slowNamespaces.remove(packet.nsp)
+                pendingConnectPayloads.removeValue(forKey: packet.nsp)
                 joinWasAnswered(for: packet.nsp)
             }
             else if leftSessions.contains(packet.nsp) { return }
@@ -713,7 +732,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         }
         guard let native = engine as? SocketEngine else {
             startDeadline(for: nsp)
-            engine?.send("1\(nsp),", withData: []) { [handleQueue] in handleQueue.socketAsync(execute: rejoin) }
+            engine?.send("1\(nsp),", withData: []) { [weak self] in self?.handleQueue.socketAsync(execute: rejoin) }
             return
         }
         // The server cannot answer before the DISCONNECT is written, which has to
@@ -721,9 +740,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let written: () -> Void = { [weak self] in
             if self?.pendingJoins[nsp]?.leave == leave { self?.startDeadline(for: nsp) }
         }
-        native.send("1\(nsp),", withData: []) { [weak native, handleQueue] in
-            handleQueue.socketAsync(execute: written)
-            native?.whenServerHasRead { handleQueue.socketAsync(execute: rejoin) }
+        // `handleQueue` may be another one by the time these run.
+        native.send("1\(nsp),", withData: []) { [weak self, weak native] in
+            self?.handleQueue.socketAsync(execute: written)
+            native?.whenServerHasRead { self?.handleQueue.socketAsync(execute: rejoin) }
         }
     }
 
@@ -1052,7 +1072,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             // Resolve the auth payload, then call `writeConnectPacket` directly
             // (NOT `connectSocket`, which would re-enter `resolveConnectPayload`
             // and double-invoke the provider).
-            let pending = consumePendingConnectPayload(for: socket) ?? socket.connectPayload
+            let pending = pendingConnectPayloads[socket.nsp] ?? socket.connectPayload
             socket.resolveConnectPayload(explicit: pending) { [weak self, weak socket] resolved in
                 guard let self = self, let socket = socket else { return }
                 self.writeConnectPacket(socket, withPayload: resolved)
@@ -1334,10 +1354,6 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         return removed
     }
 
-    private func consumePendingConnectPayload(for socket: SocketIOClient) -> [String: Any]? {
-        return pendingConnectPayloads.removeValue(forKey: socket.nsp)
-    }
-
     private func tryReconnect(reason: String, error: SocketTransportError? = nil) {
         guard reconnecting else { return }
 
@@ -1591,4 +1607,10 @@ private extension SocketPacket {
     var opensSession: Bool {
         type == .connect && (data.first as? [String: Any])?["sid"] is String
     }
+}
+
+private extension String {
+    /// Compared as sent: Swift strings are equal when only their Unicode
+    /// normalization differs, but a server can tell such credentials apart.
+    func isSameRequest(as other: String) -> Bool { utf8.elementsEqual(other.utf8) }
 }

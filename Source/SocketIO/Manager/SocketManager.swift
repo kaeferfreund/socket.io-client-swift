@@ -105,6 +105,12 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         set { crossQueueLock.lock(); _engineAttempt = newValue; crossQueueLock.unlock() }
     }
     private var _engineAttempt: UInt64 = 0
+    /// Never goes back: a subclass that has opened by itself may be ahead already.
+    private func advanceEngine(to attempt: UInt64) {
+        crossQueueLock.lock()
+        defer { crossQueueLock.unlock() }
+        _engineAttempt = max(_engineAttempt, attempt)
+    }
     /// `connectionAttempt` for readers on other queues.
     private var startedAttempt: UInt64 {
         get { crossQueueLock.lock(); defer { crossQueueLock.unlock() }; return _startedAttempt }
@@ -112,11 +118,31 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     }
     private var _startedAttempt: UInt64 = 0
 
-    /// `disconnect()` was called and the engine has not reported the close yet.
-    private var awaitsRetiredClose = false
-    /// A custom engine has no way to tell the attempts apart, so the close it
-    /// still owes for the previous connection is recognized by its reason.
-    private var ignoresRetiredClose = false
+    /// Closes that a custom engine still owes for connections `disconnect()` has
+    /// ended. It cannot tell the attempts apart, so they are recognized by their
+    /// reason. The built-in engine reports them under their own attempt.
+    private var owedCloses = 0
+    /// Set while the manager closes because no socket needs it any more.
+    private var closesUnused = false
+
+    /// A CONNECT the server has not answered yet.
+    private struct PendingJoin {
+        /// `nil` while the server still has to end a session nobody wanted.
+        let packet: String?
+        /// The app has left again, so the answer opens a session nobody wants.
+        var abandoned = false
+        /// The CONNECT to write once the answer is there.
+        var next: String?
+        var retry: DispatchWorkItem?
+    }
+    /// By namespace, for the current connection.
+    private var pendingJoins = [String: PendingJoin]()
+    /// Namespaces whose session the app has left on the current connection, until
+    /// the server answers the next CONNECT. Packets of the old session can still
+    /// arrive and must not reach the new one. Nothing on the wire tells them from
+    /// what a server middleware sends to the new session ahead of its CONNECT,
+    /// which is dropped as well.
+    private var leftSessions = Set<String>()
 
     /// Guards the properties that engine-queue callbacks read while the app may
     /// reconfigure the manager: `engine`, `handleQueue`, `bufferLimits` and
@@ -337,12 +363,21 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // waits without a timeout would never end.
         let sockets = Array(nsps.values)
         guard !sockets.isEmpty else { return }
-        handleQueue.socketAsync { for socket in sockets { socket.managerWasReleased() } }
+        handleQueue.socketAsync { for socket in sockets { socket.settleWaitingCallers() } }
     }
 
     // MARK: Methods
 
     /// Runs `work` on `handleQueue` unless the attempt that reported it is over.
+    /// The built-in engine reports on its own queue only. Any other callback comes
+    /// from a subclass with a `connect()` of its own, which does not know about
+    /// the switch to the attempt it has been started for.
+    private func adoptAttemptOfForeignCallback() {
+        guard let native = engine as? SocketEngine, !native.isOnEngineQueue else { return }
+        native.takePreparedAttempt()?()
+        engineAttempt = startedAttempt
+    }
+
     private func performForCurrentAttempt(_ work: @escaping (SocketManager) -> Void) {
         let attempt = engineAttempt
         handleQueue.socketAsync {
@@ -357,7 +392,6 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let attempt = connectionAttempt
         startedAttempt = attempt
         guard let native = engine as? SocketEngine else {
-            ignoresRetiredClose = awaitsRetiredClose
             // A custom engine may report synchronously from `connect()`.
             engineAttempt = attempt
             engine?.connect()
@@ -365,18 +399,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         }
         // The built-in engine may still have to report the end of the previous
         // connection, so it switches over itself, on its own queue.
-        native.prepareAttempt { [weak self] in self?.engineAttempt = attempt }
+        native.prepareAttempt { [weak self] in self?.advanceEngine(to: attempt) }
         native.connect()
         native.startPreparedAttempt()
-    }
-
-    /// `disconnect()` lets the engine report its close. When the app connects
-    /// again before that arrived, the report belongs to an attempt that is over,
-    /// so its sockets learn here that their session has ended.
-    internal func settleRetiredSockets() {
-        for socket in orderedSockets where socket.status == .connected {
-            socket.didDisconnect(reason: "io client disconnect")
-        }
     }
 
     private func addEngine() {
@@ -402,9 +427,6 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             DefaultSocketLogger.Logger.log("Tried connecting an already active socket", type: SocketManager.logType)
             return
         }
-        settleRetiredSockets()
-        // A `.disconnect` listener may have connected already.
-        guard status != .connected && status != .connecting else { return }
 
         // A native parser failure retires the complete transport engine. Custom
         // SocketEngineSpec implementations retain control of their own lifecycle;
@@ -523,8 +545,91 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             }
         }
 
-        engine?.send("0\(socket.nsp),\(payloadStr)", withData: [])
+        join(socket.nsp, with: "0\(socket.nsp),\(payloadStr)")
     }
+
+    /// Writes a CONNECT unless an earlier one for the namespace is unanswered.
+    ///
+    /// The server closes the whole connection for a CONNECT to a namespace it
+    /// has already joined, and nothing in an answer says which CONNECT it belongs
+    /// to. JS writes at once; the session of the first CONNECT, with its old
+    /// credentials, then receives what was meant for the second.
+    private func join(_ nsp: String, with packet: String) {
+        guard var pending = pendingJoins[nsp] else {
+            pendingJoins[nsp] = PendingJoin(packet: packet)
+            engine?.send(packet, withData: [])
+            return
+        }
+        // The same request again can simply use the answer that is on its way.
+        pending.abandoned = pending.packet != packet
+        pending.next = pending.abandoned ? packet : nil
+        pending.retry?.cancel()
+        // A server that never answers the first one may still answer another.
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self = self, self.pendingJoins.removeValue(forKey: nsp) != nil else { return }
+            self.join(nsp, with: packet)
+        }
+        pending.retry = retry
+        pendingJoins[nsp] = pending
+        let wait = connectTimeout.isFinite && connectTimeout > 0 ? connectTimeout : 20
+        handleQueue.socketAsyncAfter(deadline: .now() + wait, execute: retry)
+    }
+
+    private func leavePendingJoin(of nsp: String) {
+        pendingJoins[nsp]?.abandoned = true
+        pendingJoins[nsp]?.next = nil
+        pendingJoins[nsp]?.retry?.cancel()
+    }
+
+    /// The server has answered the CONNECT for `nsp`.
+    internal func joinWasAnswered(for nsp: String) {
+        leftSessions.remove(nsp)
+        pendingJoins.removeValue(forKey: nsp)?.retry?.cancel()
+    }
+
+    private func forgetPendingJoins() {
+        for pending in pendingJoins.values { pending.retry?.cancel() }
+        pendingJoins.removeAll()
+        leftSessions.removeAll()
+    }
+
+    /// Hands a packet to its socket, unless it belongs to a join the app has left.
+    private func deliver(_ packet: SocketPacket) {
+        guard let pending = pendingJoins[packet.nsp], pending.abandoned else {
+            if leftSessions.contains(packet.nsp), packet.type != .connect, packet.type != .error { return }
+            nsps[packet.nsp]?.handlePacket(packet)
+            return
+        }
+        guard pending.packet != nil, packet.type == .connect || packet.type == .error else { return }
+        joinWasAnswered(for: packet.nsp)
+        guard packet.type == .connect, (packet.data.first as? [String: Any])?["sid"] is String else {
+            if let next = pending.next { join(packet.nsp, with: next) }
+            return
+        }
+        endUnwantedSession(of: packet.nsp, thenJoinWith: pending.next)
+    }
+
+    /// Ends a session that JS would leave open on the server.
+    ///
+    /// The server handles a DISCONNECT one turn after reading it. A CONNECT that
+    /// it reads together with it still finds the old session and closes the whole
+    /// connection, so the next one follows after a short pause.
+    private func endUnwantedSession(of nsp: String, thenJoinWith next: String?) {
+        leftSessions.insert(nsp)
+        pendingJoins[nsp] = PendingJoin(packet: nil, abandoned: true, next: next)
+        let attempt = connectionAttempt
+        engine?.send("1\(nsp),", withData: []) { [weak self, handleQueue] in
+            handleQueue.socketAsyncAfter(deadline: .now() + SocketManager.pauseBeforeRejoin) {
+                guard let self = self, self.connectionAttempt == attempt,
+                      let pending = self.pendingJoins[nsp], pending.packet == nil else { return }
+                pending.retry?.cancel()
+                self.pendingJoins.removeValue(forKey: nsp)
+                if let next = pending.next { self.join(nsp, with: next) }
+            }
+        }
+    }
+
+    private static let pauseBeforeRejoin = 0.05
 
     private func effectiveConnectPayload(for socket: SocketIOClient,
                                          explicitPayload payload: [String: Any]?) -> [String: Any]? {
@@ -574,14 +679,16 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         reconnecting = false
         currentReconnectAttempt = 0
 
-        // Without an attempt in flight (reconnect wait) no engine will report a
-        // close, but the sockets still wait for the next attempt.
         let hasConnection = status == .connected || status == .connecting
         status = .disconnected
 
-        awaitsRetiredClose = hasConnection
+        forgetPendingJoins()
+        if hasConnection, let engine = engine, type(of: engine) != SocketEngine.self { owedCloses += 1 }
         engine?.disconnect(reason: "io client disconnect")
-        if !hasConnection { didDisconnect(reason: "io client disconnect") }
+        // Like JS, not when the engine reports its close: the app may connect
+        // again before that. A namespace the server has just ended or refused is
+        // told its own reason instead.
+        if !closesUnused { didDisconnect(reason: "io client disconnect") }
     }
 
     /// JS `Manager._destroy(socket)`: once no socket of this manager is `active`
@@ -591,7 +698,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         guard !nsps.values.contains(where: { $0.active }) else { return }
 
         DefaultSocketLogger.Logger.log("No active socket left; closing the manager", type: SocketManager.logType)
+        closesUnused = true
         disconnect()
+        closesUnused = false
     }
 
     /// Ends the running attempt after a local resource limit was exceeded.
@@ -622,9 +731,14 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // Only a namespace the server has confirmed: it treats a DISCONNECT for
         // any other as a protocol violation and closes the whole connection. An
         // unanswered join is left when its answer arrives.
-        if socket.status == .connected { engine?.send("1\(socket.nsp),", withData: []) }
+        if socket.status == .connected {
+            engine?.send("1\(socket.nsp),", withData: [])
+            leftSessions.insert(socket.nsp)
+        } else { leavePendingJoin(of: socket.nsp) }
 
         socket.didDisconnect(reason: "io client disconnect")
+        // Nothing can reach a socket the manager does not know.
+        if removeFromManager { socket.settleWaitingCallers() }
         closeIfNoSocketIsActive()
     }
 
@@ -687,10 +801,12 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason that the engine closed.
     open func engineDidClose(reason: String) {
+        adoptAttemptOfForeignCallback()
         performForCurrentAttempt { $0._engineDidClose(reason: reason) }
     }
 
     open func engineDidClose(reason: String, error: SocketTransportError) {
+        adoptAttemptOfForeignCallback()
         performForCurrentAttempt { $0._engineDidClose(reason: reason, error: error) }
     }
 
@@ -698,12 +814,12 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // Only the manager itself closes with this reason, and it is
         // `.disconnected` then: this is the previous connection of a custom
         // engine, reported after the next attempt has started.
-        if ignoresRetiredClose, status != .disconnected, reason == "io client disconnect" {
-            ignoresRetiredClose = false
-            return
+        if owedCloses > 0, reason == "io client disconnect" {
+            owedCloses -= 1
+            if status != .disconnected { return }
         }
-        awaitsRetiredClose = false
         cancelConnectTimeout()
+        forgetPendingJoins()
 
         waitingPackets.removeAll()
         // Gate R1: the closed session retains nothing. The backlog permits and
@@ -746,10 +862,12 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason the engine errored.
     open func engineDidError(reason: String) {
+        adoptAttemptOfForeignCallback()
         performForCurrentAttempt { $0._engineDidError(reason: reason) }
     }
 
     open func engineDidError(reason: String, error: SocketTransportError) {
+        adoptAttemptOfForeignCallback()
         performForCurrentAttempt { $0._engineDidError(reason: reason, error: error) }
     }
 
@@ -812,6 +930,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // `currentReconnectAttempt`, so the number is captured first.
         let succeededAttempt = reconnecting ? currentReconnectAttempt : nil
 
+        forgetPendingJoins()
         status = .connected
 
         // JS emits `reconnect` with the 1-based attempt that succeeded, before
@@ -922,7 +1041,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             return
         }
 
-        nsps[packet.nsp]?.handlePacket(packet)
+        deliver(packet)
     }
 
     /// Called when the engine receives binary data.
@@ -956,7 +1075,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         }
 
         cancelBinaryReconstructionTimer()
-        nsps[packet.nsp]?.handlePacket(packet)
+        deliver(packet)
     }
 
     // MARK: Gate R1 — receive backpressure and reconstruction deadline

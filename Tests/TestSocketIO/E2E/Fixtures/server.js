@@ -469,3 +469,7 @@ httpServer.listen(0, "127.0.0.1", () => {
   const port = httpServer.address().port;
   console.log(`READY port=${port} secret=${SECRET}`);
 });
+io.of("/review").use((s, next) => setTimeout(next, s.handshake.auth.token === "old" ? 130 : 600));
+io.of("/review").on("connection", (s) => {
+  s.on("private", msg => io.of("/").emit("observed", s.handshake.auth.token, msg));
+});

@@ -12,6 +12,8 @@ internal protocol EngineWebSocketTransport: AnyObject {
     var bytesInFlight: Int { get }
     func connect()
     func sendBatch(_ messages: [EngineWebSocketMessage], completion: @escaping (Result<Void, Error>) -> Void)
+    /// Sends the closing message; the limits of the queue do not apply to it.
+    func sendLast(_ message: EngineWebSocketMessage, completion: @escaping (Result<Void, Error>) -> Void)
     func close(code: Int, reason: Data?)
     func abort()
 }
@@ -19,6 +21,9 @@ internal protocol EngineWebSocketTransport: AnyObject {
 extension EngineWebSocketTransport {
     var sentMessageCount: UInt64 { 0 }
     var bytesInFlight: Int { 0 }
+    func sendLast(_ message: EngineWebSocketMessage, completion: @escaping (Result<Void, Error>) -> Void) {
+        sendBatch([message], completion: completion)
+    }
 }
 
 internal enum EngineWebSocketMessage: Equatable {

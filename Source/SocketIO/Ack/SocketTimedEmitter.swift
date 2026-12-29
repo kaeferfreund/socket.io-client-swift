@@ -145,7 +145,8 @@ internal struct SocketValueSnapshot: @unchecked Sendable {
     let values: [Any]
 
     init(_ values: [Any]) throws {
-        self.values = try SocketJSONTree.copy(values) { value in
+        self.values = try SocketJSONTree.copy(values) { value, depth in
+            guard depth <= 1025 else { throw SnapshotError.unsupportedValue }
             switch value {
             case is NSNull: return value
             case let value as String: return value

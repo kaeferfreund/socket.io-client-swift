@@ -160,9 +160,9 @@ final class SocketClientRegressionTest: XCTestCase {
         var received = [Any]()
         socket.on("news") { data, _ in received += data }
         queue.sync { socket.disconnect(); socket.connect() }
-        try receive("2[\"news\",\"old\"]")
-        try receive("0{\"sid\":\"two\"}")
-        try receive("2[\"news\",\"new\"]")
+        manager.parseEngineMessage("2[\"news\",\"old\"]"); settle()
+        manager.parseEngineMessage("0{\"sid\":\"two\"}"); settle()
+        manager.parseEngineMessage("2[\"news\",\"new\"]"); settle()
         XCTAssertEqual(received as? [String], ["new"])
     }
 

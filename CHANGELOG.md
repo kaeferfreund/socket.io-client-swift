@@ -17,8 +17,8 @@ No public declaration was removed or changed. The behavior changes below follow 
 - An engine handshake that completes after `disconnect()` no longer opens the manager again.
 - `disconnect()` while the manager waits for its next reconnect attempt now reaches the sockets.
 - `SocketManager.connect()` does nothing while an attempt, including a reconnect attempt, is already in flight, as in JavaScript.
-- Leaving a namespace whose CONNECT the server has not answered no longer ends the whole connection. The server treats a DISCONNECT for such a namespace as a protocol violation, so it is sent once the answer arrives.
-- `SocketManager.disconnect()` followed by `connect()` on a socket in the same turn connects again.
+- Leaving a namespace whose CONNECT the server has not answered no longer ends the whole connection. The server treats a DISCONNECT for such a namespace as a protocol violation, so it is sent once the answer arrives. Joining again before that waits for the answer too: a second CONNECT would end the connection, or its events would reach the session of the earlier credentials.
+- `SocketManager.disconnect()` ends the sessions of its sockets before it returns, as in JavaScript, so a `connect()` in the same turn connects again.
 - The manager closes when the server has disconnected or refused its last active namespace, as in JavaScript.
 - A second CONNECT with a new session ID starts that session, and a CONNECT_ERROR for a connected namespace ends it. Before, the socket kept an old session or stayed `.connected` for good.
 - Events of a session the app has left are no longer buffered for the session it joins next on the same connection.
@@ -40,11 +40,11 @@ No public declaration was removed or changed. The behavior changes below follow 
 - An event that asks for an acknowledgement no longer sets the connection state recovery offset, as in JavaScript.
 - `rawEmitView` and `SocketManager.emitAll` go through the retry queue when `.retries` is set, so they keep their order. Like `emit`, they then need a finite `.ackTimeout` and otherwise report `.error`.
 - The retry queue no longer sends a packet twice within one session on connect, and sends nothing once the heartbeat has expired.
-- An outgoing listener that ends the session stops the packet it was called for, and leaves the remaining packets buffered. Before, a listener that switched users could send the previous user's packet into the new session.
+- An outgoing listener that ends the session stops the packet it was called for, and leaves the remaining packets buffered. With `.retries`, the packet is sent again in the next session unless `clearRecoveryState()` was called. Before, a listener that switched users could send the previous user's packet into the new session.
 - `disconnect()` and `connect()` from inside a `.connectError` or `.disconnect` listener keep the connection they start.
 - Removing a handler may release an object that removes handlers itself; this no longer blocks.
 - `emitWithAck(…).timingOut(after:)` withdraws a packet that was still buffered when its time ran out, as the newer timeout API already did.
-- Emits with an acknowledgement callback that cannot be encoded, and all callers still waiting when the manager is released, now always get their acknowledgement settled. `emitWithAck(…).timingOut(after:)` still reports an unencodable payload through `.error` only.
+- Emits with an acknowledgement callback that cannot be encoded, and all callers still waiting when the manager is released or their namespace is removed from it, now always get their acknowledgement settled. `emitWithAck(…).timingOut(after:)` still reports an unencodable payload through `.error` only.
 - The CONNECT `auth` payload is encoded like every other packet: dates become ISO 8601 strings and non-finite numbers `null`.
 - Unpaired UTF-16 surrogates such as `"\ud83d"` in server JSON are decoded as U+FFFD instead of ending the connection with a parse error.
 - Add `SocketIOClient.removeAllListeners()`, which also removes the catch-all listeners that `removeAllHandlers()` keeps.

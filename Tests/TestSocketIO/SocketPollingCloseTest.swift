@@ -680,3 +680,28 @@ extension SocketPollingCloseTest {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.8)
     }
 }
+
+extension SocketPollingCloseTest {
+    func testTheNextPostCountsAsProgressEvenWithTheSameSize() {
+        connect()
+        let sent = expectation(description: "post started")
+        let second = expectation(description: "second started")
+        let stopped = expectation(description: "cancelled")
+        fixture.observePosts { req in
+            if req.body == "4first" { sent.fulfill() }
+            if req.body == "4other" { second.fulfill() }
+        }
+        fixture.observeStops { method in if method == "POST" { stopped.fulfill() } }
+        engine.engineQueue.sync { engine.retirementDeadline = 1 }
+        engine.write("first", withType: .message, withData: [])
+        wait(for: [sent], timeout: 5)
+        engine.write("other", withType: .message, withData: [])
+        engine.disconnect(reason: "io client disconnect")
+        usleep(700_000)
+        fixture.releasePost()
+        wait(for: [second],timeout: 3)
+        let start = Date()
+        wait(for: [stopped], timeout: 4)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.9)
+    }
+}

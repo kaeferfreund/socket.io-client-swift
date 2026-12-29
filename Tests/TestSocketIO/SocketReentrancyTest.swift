@@ -368,31 +368,197 @@ final class SocketReentrancyTest: XCTestCase {
         }
     }
 
-    /// The server closes the whole connection for a DISCONNECT it does not expect.
-    func testAnUnansweredNamespaceIsLeftOnceItsAnswerArrives() throws {
+    /// The server closes the whole connection for a DISCONNECT it does not expect
+    /// and for a CONNECT to a namespace it has joined already.
+    func testAnUnansweredNamespaceIsLeftOnceItsAnswerArrives() {
         let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
         let engine = MockEngine()
         manager.engine = engine
-        try queue.sync {
+        let slow = manager.socket(forNamespace: "/slow")
+        func receive(_ packet: String) { manager.parseEngineMessage(packet); queue.sync {} }
+        func wire() -> [String] {
+            defer { engine.sentPackets.removeAll() }
+            return engine.sentPackets.map { $0.0 }.filter { $0.contains("/slow") }
+        }
+        queue.sync {
             manager.setTestStatus(.connected)
             manager.defaultSocket.connect()
-            manager.defaultSocket.handlePacket(try manager.parseString(#"0{"sid":"root"}"#))
-            let slow = manager.socket(forNamespace: "/slow")
-            func wire() -> [String] { engine.sentPackets.map { $0.0 }.filter { $0.contains("/slow") } }
             slow.connect()
             slow.disconnect()
             XCTAssertEqual(wire(), ["0/slow,"])
-            slow.handlePacket(try manager.parseString(#"0/slow,{"sid":"a"}"#))
-            XCTAssertEqual(wire(), ["0/slow,", "1/slow,"])
+        }
+        receive(#"0/slow,{"sid":"a"}"#)
+        queue.sync {
+            XCTAssertEqual(wire(), ["1/slow,"])
             XCTAssertEqual(slow.status, .disconnected)
-
-            // Left, joined again and left as the first answer's session: one DISCONNECT.
-            engine.sentPackets.removeAll()
-            slow.connect(); slow.disconnect(); slow.connect()
-            slow.handlePacket(try manager.parseString(#"0/slow,{"sid":"b"}"#))
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        queue.sync {
+            // Joined again as someone else: the first answer is not theirs.
+            slow.connect(withPayload: ["token": "old"])
             slow.disconnect()
-            slow.handlePacket(try manager.parseString(#"0/slow,{"sid":"c"}"#))
-            XCTAssertEqual(wire(), ["0/slow,", "0/slow,", "1/slow,"])
+            slow.connect(withPayload: ["token": "new"])
+            slow.emit("private")
+            XCTAssertEqual(wire(), [#"0/slow,{"token":"old"}"#])
+        }
+        receive(#"2/slow,["for-old"]"#)
+        receive(#"0/slow,{"sid":"b"}"#)
+        queue.sync {
+            // The server would close the connection for both in one read.
+            XCTAssertEqual(wire(), ["1/slow,"])
+            XCTAssertEqual(slow.status, .connecting)
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        queue.sync {
+            XCTAssertEqual(wire(), [#"0/slow,{"token":"new"}"#])
+        }
+        receive(#"0/slow,{"sid":"c"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.sid, "c")
+            XCTAssertEqual(wire(), [#"2/slow,["private"]"#])
+
+            // Joined again as before: the answer on its way will do.
+            slow.disconnect()
+            slow.connect(); slow.disconnect(); slow.connect()
+            XCTAssertEqual(wire(), ["1/slow,", "0/slow,"])
+        }
+        receive(#"0/slow,{"sid":"d"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.sid, "d")
+            XCTAssertEqual(wire(), [])
+        }
+    }
+
+    /// Events of an unwanted session may still arrive after the app joined again.
+    func testEventsOfAnAbandonedJoinDoNotReachTheNextSession() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        var received = [String]()
+        func receive(_ packet: String) { manager.parseEngineMessage(packet); queue.sync {} }
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.on("welcome") { data, _ in received += data as? [String] ?? [] }
+            slow.connect()
+            slow.disconnect()
+        }
+        receive(#"0/slow,{"sid":"a"}"#)
+        queue.sync { slow.connect() }
+        receive(#"2/slow,["welcome","a"]"#)
+        Thread.sleep(forTimeInterval: 0.2)
+        receive(#"2/slow,["welcome","a"]"#)
+        receive(#"0/slow,{"sid":"b"}"#)
+        receive(#"2/slow,["welcome","b"]"#)
+        XCTAssertEqual(received, ["b"])
+    }
+
+    /// `manager.disconnect(); socket.connect()` with a listener that cleans up.
+    func testAConnectAfterAManagerDisconnectSurvivesACleanupListener() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        manager.engine = MockEngine()
+        let socket = manager.defaultSocket
+        queue.sync {
+            manager.setTestStatus(.connected)
+            socket.setTestStatus(.connected)
+            socket.on(clientEvent: .disconnect) { [unowned socket] _, _ in socket.disconnect() }
+            manager.disconnect()
+            socket.connect()
+            XCTAssertTrue(socket.active)
+            XCTAssertEqual(socket.status, .connecting)
+            XCTAssertEqual(manager.status, .connecting)
+        }
+    }
+
+    /// The switch to an earlier attempt may still wait on the engine queue when a
+    /// subclass has already opened the next one.
+    func testAnEarlierPreparationDoesNotTakeBackTheAttemptOfASubclass() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .reconnects(false)])
+        let engine = OpensAtOnceEngine(client: manager, url: url, config: manager.config)
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        engine.engineQueue.suspend()
+        queue.sync { socket.connect(); socket.disconnect(); socket.connect() }
+        queue.sync {}
+        // After the switch to the first attempt, before the one to the second.
+        engine.beforeSecondSwitch = { manager.parseEngineMessage(#"0{"sid":"b"}"#) }
+        engine.engineQueue.resume()
+        engine.engineQueue.sync {}
+        queue.sync { XCTAssertEqual(socket.sid, "b") }
+    }
+
+    /// A subclass with its own `connect()` can fail before the engine queue has
+    /// switched to the new attempt.
+    func testAFailureFromInsideAnOwnConnectIsReported() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .reconnects(false)])
+        let engine = FailingEngine(client: manager, url: url, config: manager.config)
+        manager.engine = engine
+        var errors = 0
+        queue.sync {
+            manager.defaultSocket.on(clientEvent: .connectError) { _, _ in errors += 1 }
+            manager.defaultSocket.connect()
+        }
+        engine.engineQueue.sync {}
+        queue.sync {
+            XCTAssertEqual(errors, 1)
+            XCTAssertEqual(manager.status, .notConnected)
+        }
+    }
+
+    /// A server whose middleware never answers must not block the namespace for good.
+    func testAnotherConnectFollowsWhenTheFirstIsNeverAnswered() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .connectTimeout(0.1)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let written = expectation(description: "second CONNECT")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            let slow = manager.socket(forNamespace: "/slow")
+            slow.connect(withPayload: ["token": "old"])
+            slow.disconnect()
+            engine.onWrite = { packet, _ in if packet.contains("new") { written.fulfill() } }
+            slow.connect(withPayload: ["token": "new"])
+        }
+        wait(for: [written], timeout: 5)
+    }
+
+    /// An emit on any thread may find the heartbeat expired just as a late ping
+    /// renews it. Without a common lock this left about one engine in 200 expired
+    /// but open.
+    func testAPingThatRacesTheExpiryCheckNeverLeavesTheEngineStuck() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .forceWebsockets(true)])
+        let engine = SocketEngine(client: manager, url: url, config: manager.config)
+        let transports = SocketUncheckedSendableBox(NSMutableArray())
+        engine.webSocketTransportFactory = { _ in
+            let transport = ManualTransport()
+            transports.value.add(transport)
+            return transport
+        }
+        let end = Date(timeIntervalSinceNow: 1.5)
+        while Date() < end {
+            engine.connect()
+            engine.engineQueue.sync {
+                let transport = transports.value.lastObject as? ManualTransport
+                transport?.onEvent?(.opened(protocol: nil))
+                transport?.onEvent?(.message(.text(#"0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#)))
+                transports.value.removeAllObjects()
+                let late = engine.heartbeatNow() + .seconds(3600)
+                engine.heartbeatNow = { late }
+            }
+            let before = Int.random(in: 0..<400), after = Int.random(in: 0..<400)
+            engine.engineQueue.socketAsync {
+                for _ in 0..<before { _ = engine.closed }
+                engine.parseEngineMessage("2")
+            }
+            for _ in 0..<after { _ = engine.closed }
+            let expired = engine.hasPingExpired
+            engine.engineQueue.sync {}
+            engine.engineQueue.sync {}
+            XCTAssertFalse(expired && !engine.closed && engine.hasPingExpired)
+            engine.disconnect(reason: "next")
+            engine.engineQueue.sync { engine.heartbeatNow = { .now() } }
         }
     }
 
@@ -413,4 +579,349 @@ final class SocketReentrancyTest: XCTestCase {
         manager = nil
         wait(for: [settled], timeout: 5)
     }
+}
+
+private final class OwnSyncOpenAsyncClose: SocketEngine {
+    override func connect() { client?.engineDidOpen(reason: "custom") }
+    override func disconnect(reason: String) {
+        engineQueue.socketAsync { self.client?.engineDidClose(reason: reason) }
+    }
+    override func write(_ msg: String, withType type: SocketEnginePacketType, withData data: [Data], completion: (() -> ())? = nil) { completion?() }
+}
+
+extension SocketReentrancyTest {
+    func testAcknowledgedEmitsOfThePreviousIdentityAreNotSent() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        var replies = [String]()
+        queue.suspend()
+        socket.emit("secret-old-plain", ack: { e,_ in replies.append(String(describing: e)) })
+        socket.timeout(after: 10).emit("secret-old-timed") { e,_ in replies.append(String(describing: e)) }
+        socket.clearRecoveryState()
+        socket.emit("new")
+        queue.resume()
+        queue.sync {
+            manager.setTestStatus(.connected)
+            socket.didConnect(toNamespace: "/", payload: ["sid": "new"])
+            XCTAssertEqual(engine.sentPackets.map(\.0), [#"2["new"]"#])
+            XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [])
+        }
+    }
+
+    func testEveryLateCloseOfACustomEngineIsIgnored() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .reconnects(false)])
+        let engine = LateClosingEngine(client: manager, url: url, options: nil)
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        queue.sync { socket.connect() }
+        engine.engineQueue.sync { engine.client?.engineDidOpen(reason:"a"); engine.client?.parseEngineMessage(#"0{"sid":"a"}"#) }
+        queue.sync {
+            XCTAssertEqual(socket.status, .connected)
+            engine.engineQueue.suspend()
+            for _ in 0..<2 { socket.disconnect(); socket.connect() }
+            engine.engineQueue.resume()
+        }
+        engine.engineQueue.sync { engine.client?.engineDidOpen(reason:"c"); engine.client?.parseEngineMessage(#"0{"sid":"c"}"#) }
+        queue.sync {
+            XCTAssertEqual(socket.status, .connected)
+            XCTAssertEqual(socket.sid, "c")
+        }
+    }
+
+    func testALateCloseOfASubclassThatOpensAtOnceIsIgnored() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .reconnects(false)])
+        let engine = OwnSyncOpenAsyncClose(client: manager, url: url, config: manager.config)
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        queue.sync { socket.connect() }
+        engine.engineQueue.sync { engine.client?.parseEngineMessage(#"0{"sid":"a"}"#) }
+        queue.sync {
+            XCTAssertEqual(socket.status, .connected)
+            engine.engineQueue.suspend()
+            socket.disconnect(); socket.connect()
+            engine.engineQueue.resume()
+        }
+        engine.engineQueue.sync { engine.client?.parseEngineMessage(#"0{"sid":"b"}"#) }
+        queue.sync {
+            XCTAssertEqual(manager.status, .connected)
+            XCTAssertEqual(socket.status, .connected)
+            XCTAssertEqual(socket.sid, "b")
+        }
+    }
+
+    func testRemovingAnUnansweredNamespaceAndJoiningAgainKeepsTheConnection() throws { try checkRejoin(removing: true) }
+    func testJoiningAgainBeforeALateAnswerKeepsTheConnection() throws { try checkRejoin(removing: false) }
+    private func checkRejoin(removing: Bool) throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnects(false), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let slow = manager.socket(forNamespace: "/slow")
+        let begin = expectation(description: "began")
+        let ended = expectation(description: "finished")
+        queue.sync {
+            root.on(clientEvent: .disconnect) { data,_ in XCTFail("root lost \(data)"); ended.fulfill() }
+            root.on(clientEvent: .connect) { _, _ in
+                slow.connect(withPayload: ["token": "old"])
+                if removing { manager.disconnectSocket(slow) } else { slow.disconnect() }
+                begin.fulfill()
+                if !removing {
+                    usleep(650_000)
+                    slow.connect(withPayload: ["token": "new"])
+                }
+            }
+            root.connect()
+        }
+        wait(for: [begin], timeout: 5)
+        if removing {
+            usleep(750_000)
+            queue.sync {
+                let fresh = manager.socket(forNamespace: "/slow")
+                fresh.on(clientEvent: .connect) { _,_ in ended.fulfill() }
+                fresh.connect(withPayload: ["token": "new"])
+            }
+        } else {
+            queue.socketAsyncAfter(deadline: .now()+2.0) { if root.status == .connected { ended.fulfill() } }
+        }
+        wait(for: [ended],timeout: 4)
+        queue.sync {
+            XCTAssertEqual(root.status, .connected)
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+}
+
+extension SocketReentrancyTest {
+    func testJoiningAgainUsesTheNewCredentials() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnects(false), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let slow = manager.socket(forNamespace: "/review")
+        let done = expectation(description: "server saw event")
+        queue.sync {
+            root.on("observed") { data,_ in
+                XCTAssertEqual(data.first as? String, "new", "\(data)")
+                done.fulfill()
+            }
+            root.on(clientEvent: .connect) { _,_ in
+                slow.connect(withPayload: ["token":"old"])
+                slow.clearRecoveryState()
+                slow.disconnect()
+                slow.connect(withPayload: ["token":"new"])
+                slow.emit("private", "secret-for-new")
+            }
+            root.connect()
+        }
+        wait(for:[done], timeout: 4)
+        queue.sync {
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+
+    func testARemovedNamespaceSettlesItsCallers() {
+        var manager: SocketManager? = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let socket = manager!.defaultSocket
+        var replies = [String]()
+        queue.sync {
+            socket.emitWithAck("legacy").timingOut(after: 0) { _ in replies.append("legacy") }
+            socket.timeout(after: .infinity).emit("modern") { _,_ in replies.append("modern") }
+            manager?.disconnectSocket(socket)
+            manager = nil
+        }
+        queue.sync {
+            XCTAssertNil(socket.manager)
+            XCTAssertEqual(replies.count, 2)
+            XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [])
+        }
+    }
+
+    func testAManagerRestartDoesNotRejoinAPendingNamespace() {
+        let manager = SocketManager(socketURL:url,config:[.handleQueue(queue), .reconnects(false)])
+        let engine = LateClosingEngine(client: manager, url: url, options: nil)
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        let slow = manager.socket(forNamespace:"/slow")
+        queue.sync { socket.connect() }
+        engine.engineQueue.sync { engine.client?.engineDidOpen(reason:"a"); engine.client?.parseEngineMessage(#"0{"sid":"a"}"#) }
+        queue.sync {
+            XCTAssertEqual(socket.status,.connected)
+            slow.connect(withPayload: ["user":"old"])
+            engine.sentPackets.removeAll()
+            engine.engineQueue.suspend()
+            manager.disconnect()
+            socket.connect(withPayload: ["user":"new"])
+            engine.engineQueue.resume()
+        }
+        engine.engineQueue.sync { engine.client?.engineDidOpen(reason:"b"); engine.client?.parseEngineMessage(#"0{"sid":"b"}"#) }
+        queue.sync {
+            XCTAssertEqual(socket.status,.connected)
+            XCTAssertEqual(slow.status,.disconnected)
+            XCTAssertFalse(engine.sentPackets.contains { $0.0.contains("old") }, "\(engine.sentPackets)")
+        }
+    }
+}
+
+extension SocketReentrancyTest {
+    @MainActor
+    func testAnAsyncAckAcceptsTheDeepestPermittedAnswerWithLogging() async throws {
+        let q = DispatchQueue(label: "reentrancy.ack")
+        let manager = SocketManager(socketURL: URL(string:"https://localhost")!, config: [.handleQueue(q), .log(true)])
+        let socket = manager.defaultSocket
+        let engine = MockEngine()
+        manager.engine = engine
+        q.sync {
+            manager.setTestStatus(.connected)
+            socket.didConnect(toNamespace: "/", payload: ["sid":"a"])
+            engine.onWrite = { [weak manager] _,_ in
+                let n = 510
+                manager?.parseEngineMessage("30[" + String(repeating:"[", count:n) + "0" + String(repeating:"]", count:n) + "]")
+            }
+        }
+        let response = try await socket.timeout(after: 1).emitWithAck("echo")
+        XCTAssertEqual(response.count, 1)
+        withExtendedLifetime(manager) {}
+    }
+    @MainActor
+    func testAnAsyncAckAcceptsTheDeepestPermittedDictionary() async throws {
+        let q = DispatchQueue(label: "reentrancy.ack")
+        let manager = SocketManager(socketURL: URL(string:"https://localhost")!, config: [.handleQueue(q), .log(false)])
+        let socket = manager.defaultSocket
+        let engine = MockEngine()
+        manager.engine = engine
+        q.sync {
+            manager.setTestStatus(.connected)
+            socket.didConnect(toNamespace: "/", payload: ["sid":"a"])
+            engine.onWrite = { [weak manager] _,_ in
+                let n = 510
+                manager?.parseEngineMessage("30[" + String(repeating:"{\"x\":", count:n) + "0" + String(repeating:"}", count:n) + "]")
+            }
+        }
+        let response = try await socket.timeout(after: 1).emitWithAck("echo")
+        XCTAssertEqual(response.count, 1)
+        withExtendedLifetime(manager) {}
+    }
+}
+extension SocketReentrancyTest {
+    @MainActor
+    func testAnAsyncAckKeepsCanonicallyEquivalentKeys() async throws {
+        let q = DispatchQueue(label: "reentrancy.ack")
+        let manager = SocketManager(socketURL: URL(string:"https://localhost")!, config: [.handleQueue(q), .log(false)])
+        let socket = manager.defaultSocket
+        let engine = MockEngine()
+        manager.engine = engine
+        q.sync {
+            manager.setTestStatus(.connected)
+            socket.didConnect(toNamespace: "/", payload: ["sid":"a"])
+            engine.onWrite = { [weak manager] _,_ in
+                manager?.parseEngineMessage(#"30[{"\u00e9":1,"e\u0301":2}]"#)
+            }
+        }
+        let response = try await socket.timeout(after: 1).emitWithAck("echo")
+        XCTAssertEqual(response.count, 1)
+        withExtendedLifetime(manager) {}
+    }
+    func testAStoppedPacketSettlesItsLegacyAck() throws {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let socket = manager.defaultSocket
+        var results = [String]()
+        try queue.sync {
+            manager.setTestStatus(.connected)
+            manager.socket(forNamespace: "/other").connect()
+            socket.connect(withPayload: ["token":"old"])
+            socket.handlePacket(try manager.parseString(#"0{"sid":"a"}"#))
+            socket.addAnyOutgoingListener { [weak socket] _ in
+                socket?.clearRecoveryState()
+                socket?.disconnect()
+                socket?.connect(withPayload: ["token":"new"])
+            }
+            socket.emitWithAck("private","old payload").timingOut(after: 0) { data in results.append(data.first as? String ?? "none") }
+            socket.handlePacket(try manager.parseString(#"0{"sid":"b"}"#))
+        }
+        queue.sync {
+            XCTAssertFalse(engine.sentPackets.contains { $0.0.contains("old payload") })
+            XCTAssertEqual(results, ["NO ACK"])
+            socket.handleAck(0,data:["new session"])
+            XCTAssertEqual(results, ["NO ACK"])
+        }
+    }
+}
+
+extension SocketReentrancyTest {
+    func testANativeManagerRestartDoesNotRejoinAPendingNamespace() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnects(false), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let slow = manager.socket(forNamespace: "/review")
+        let done = expectation(description: "server saw event")
+        done.isInverted = true
+        let second = expectation(description: "reconnected")
+        var disconnects = 0
+        var opened = 0
+        queue.sync {
+            root.on("observed") { data,_ in
+                XCTFail("pending namespace rejoined: \(data)")
+                done.fulfill()
+            }
+            slow.on(clientEvent: .disconnect) { _,_ in disconnects += 1 }
+            slow.on(clientEvent: .connect) { _,_ in slow.emit("private","from-new-connection") }
+            root.on(clientEvent: .connect) { _,_ in
+                opened += 1
+                guard opened == 1 else { second.fulfill(); return }
+                slow.connect(withPayload: ["token":"old"])
+                manager.disconnect()
+                root.connect(withPayload: ["token":"new"])
+            }
+            root.connect()
+        }
+        wait(for:[second,done], timeout: 1.1)
+        queue.sync {
+            XCTAssertEqual(disconnects,1)
+            XCTAssertEqual(slow.status,.disconnected)
+            root.removeAllHandlers()
+            slow.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+}
+
+extension SocketReentrancyTest {
+    /// Only locally supplied data can hold itself; it must fail, not loop.
+    func testAnAsyncAckRefusesDataThatContainsItself() {
+        let cycle = NSMutableArray()
+        cycle.add(cycle)
+        defer { cycle.removeAllObjects() }
+        XCTAssertThrowsError(try SocketValueSnapshot([cycle]))
+    }
+}
+
+private final class FailingEngine: SocketEngine {
+    override func connect() {
+        client?.engineDidError(reason: "failed at once")
+        client?.engineDidClose(reason: "failed at once")
+    }
+}
+
+/// Opens inside `connect()` and does nothing to close.
+private final class OpensAtOnceEngine: SocketEngine {
+    var beforeSecondSwitch: (() -> Void)?
+    private var connects = 0
+
+    override func connect() {
+        connects += 1
+        if connects == 2 { engineQueue.async { self.beforeSecondSwitch?() } }
+        client?.engineDidOpen(reason: "at once")
+    }
+
+    override func disconnect(reason: String) {}
 }

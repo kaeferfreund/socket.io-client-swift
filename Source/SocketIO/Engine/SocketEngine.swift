@@ -404,7 +404,7 @@ open class SocketEngine: NSObject,
             // however long that takes; only a write that stops making progress
             // is given up here, so a slow link does not lose queued packets.
             let settled = SocketFlag()
-            transport.sendBatch([.text("1")]) { [weak transport] result in
+            transport.sendLast(.text("1")) { [weak transport] result in
                 settled.set()
                 if case .success = result { transport?.close(code: 1000, reason: nil) }
                 else { transport?.abort() }
@@ -436,16 +436,19 @@ open class SocketEngine: NSObject,
     internal static let slowestBytesPerSecond = 16 * 1024.0
 
     /// Aborts a retiring transport once a whole `interval` passed without a
-    /// single message leaving it. A large message gets the time it needs on a
-    /// slow link on top.
+    /// single message leaving it, or more if the current message is so large that
+    /// a slow link needs longer.
     private static func abortWhenStalled(_ transport: EngineWebSocketTransport, on queue: DispatchQueue,
-                                         after interval: TimeInterval, sent: UInt64, unless settled: SocketFlag) {
-        let allowance = interval + Double(transport.bytesInFlight) / slowestBytesPerSecond
-        queue.socketAsyncAfter(deadline: .now() + allowance) {
+                                         after interval: TimeInterval, sent: UInt64, waited: TimeInterval = 0,
+                                         unless settled: SocketFlag) {
+        queue.socketAsyncAfter(deadline: .now() + interval) {
             guard !settled.isSet else { return }
             let now = transport.sentMessageCount
-            guard now != sent else { return transport.abort() }
-            abortWhenStalled(transport, on: queue, after: interval, sent: now, unless: settled)
+            let waited = now == sent ? waited + interval : 0
+            guard waited < max(interval, Double(transport.bytesInFlight) / slowestBytesPerSecond) else {
+                return transport.abort()
+            }
+            abortWhenStalled(transport, on: queue, after: interval, sent: now, waited: waited, unless: settled)
         }
     }
 
@@ -1536,17 +1539,20 @@ private final class RetiringPollingSender {
     /// Bounds a stalled POST, both one that was already in flight when the engine
     /// closed and those this sender starts itself.
     func watchForStall() {
-        measureProgress { sent in self.watchForStall(lastSent: sent, lastIndex: self.index) }
+        measureProgress { sent in self.watchForStall(lastSent: sent, lastStep: self.step) }
     }
 
-    private func watchForStall(lastSent: Int64, lastIndex: Int) {
+    /// Changes with every POST, including the one that was under way at the close.
+    private var step: Int { started ? index + 1 : 0 }
+
+    private func watchForStall(lastSent: Int64, lastStep: Int) {
         // Not retained by the timer: the barrier or the running task does that
         // for as long as there is something to send.
         queue.socketAsyncAfter(deadline: .now() + stallLimit) { [weak self] in
             guard let self = self else { return }
             self.measureProgress { sent in
-                guard sent != lastSent || self.index != lastIndex else { return self.finish(cancelling: true) }
-                self.watchForStall(lastSent: sent, lastIndex: self.index)
+                guard sent != lastSent || self.step != lastStep else { return self.finish(cancelling: true) }
+                self.watchForStall(lastSent: sent, lastStep: self.step)
             }
         }
     }

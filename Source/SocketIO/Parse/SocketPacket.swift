@@ -214,7 +214,7 @@ public struct SocketPacket : CustomStringConvertible {
     /// a dispatch worker thread runs out of stack long before the parser's limit.
     private mutating func fillInPlaceholders() {
         let attachments = binary
-        data = SocketJSONTree.copy(data) { value in
+        data = SocketJSONTree.copy(data) { value, _ in
             guard let dictionary = value as? JSON,
                   let marker = dictionary["_placeholder"] as? NSNumber,
                   CFGetTypeID(marker) == CFBooleanGetTypeID(), marker.boolValue,
@@ -239,7 +239,9 @@ internal enum SocketJSONTree {
     ///
     /// Keeps its own stack: the server decides how deep a payload is nested, and
     /// a dispatch worker thread runs out of stack long before the parser's limit.
-    static func copy(_ items: [Any], replacing replace: (Any) throws -> Any?) rethrows -> [Any] {
+    /// It is also told how deep the value is nested, because locally supplied
+    /// containers can hold themselves.
+    static func copy(_ items: [Any], replacing replace: (Any, Int) throws -> Any?) rethrows -> [Any] {
         var stack = [Frame(pending: items, keys: [], isArray: true)]
         while true {
             let top = stack.count - 1, position = stack[top].next
@@ -252,7 +254,7 @@ internal enum SocketJSONTree {
                 continue
             }
             let value = stack[top].pending[position]
-            if let replacement = try replace(value) {
+            if let replacement = try replace(value, stack.count) {
                 stack[top].pending[position] = replacement
                 stack[top].next += 1
             } else if let dictionary = value as? [String: Any] {

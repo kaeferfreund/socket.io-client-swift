@@ -442,3 +442,59 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         queue.sync { XCTAssertEqual(c.cancels, 1); XCTAssertEqual(completions, 1) }
     }
 }
+
+extension URLSessionWebSocketTransportTest {
+    func testAGracefulCloseIsNotSubjectToTheQueueLimits() {
+        let url = URL(string: "https://localhost")!
+        let manager = SocketManager(socketURL: url)
+        let engine = SocketEngine(client: manager,url:url,config:[.forceWebsockets(true)])
+        let q = engine.engineQueue
+        let conn = Connection()
+        let transport = URLSessionWebSocketTransport(queue:q,maximumPendingBatches:1) { conn }
+        engine.webSocketTransportFactory = { _ in transport }
+        engine.connect()
+        q.sync { conn.onEvent?(.opened(protocol:nil)) }
+        q.sync { conn.receives.removeFirst()(.success(.text(#"0{"sid":"a","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#))) }
+        q.sync {}
+        engine.write(String(repeating:"x",count:1_000_000), withType:.message, withData:[])
+        q.sync {
+            XCTAssertEqual(transport.bytesInFlight, 1_000_001)
+            XCTAssertEqual(conn.cancels, 0)
+        }
+        engine.disconnect(reason:"io client disconnect")
+        q.sync {
+            XCTAssertEqual(conn.cancels, 0)
+            XCTAssertEqual(transport.bytesInFlight, 1_000_001)
+        }
+    }
+}
+
+extension URLSessionWebSocketTransportTest {
+    func testALargeMessageGivesNoExtraTimeToTheOnesBehindIt() {
+        let url = URL(string: "https://localhost")!
+        let manager = SocketManager(socketURL: url)
+        let engine = SocketEngine(client: manager,url:url,config:[.forceWebsockets(true)])
+        let q = engine.engineQueue
+        let conn = Connection()
+        let transport = URLSessionWebSocketTransport(queue:q) { conn }
+        engine.webSocketTransportFactory = { _ in transport }
+        engine.connect()
+        q.sync { conn.onEvent?(.opened(protocol:nil)) }
+        q.sync { conn.receives.removeFirst()(.success(.text(#"0{"sid":"a","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#))) }
+        q.sync { engine.retirementDeadline = 0.02 }
+        engine.write(String(repeating:"x",count:16_384), withType:.message, withData:[])
+        q.sync {
+            XCTAssertEqual(transport.bytesInFlight, 16_385)
+            XCTAssertEqual(conn.cancels, 0)
+        }
+        engine.disconnect(reason:"io client disconnect")
+        q.sync { conn.sends.removeFirst()(nil) }
+        q.sync { XCTAssertEqual(transport.bytesInFlight, 1) }
+        usleep(250_000)
+        q.sync {
+            XCTAssertEqual(conn.cancels, 1)
+            XCTAssertEqual(transport.bytesInFlight,0)
+            transport.abort()
+        }
+    }
+}

@@ -131,9 +131,19 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
             return
         }
         // Even an empty batch participates in FIFO completion ordering.
-        batches.append(Batch(messages: messages, bytes: bytes, completion: completion))
-        pendingBytes += bytes
-        pendingMessages += messages.count
+        enqueue(Batch(messages: messages, bytes: bytes, completion: completion))
+    }
+
+    internal func sendLast(_ message: EngineWebSocketMessage, completion: @escaping (Result<Void, Error>) -> Void) {
+        assertQueue()
+        guard state == .open else { return completion(.failure(EngineWebSocketError.notOpen)) }
+        enqueue(Batch(messages: [message], bytes: message.byteCount, completion: completion))
+    }
+
+    private func enqueue(_ batch: Batch) {
+        batches.append(batch)
+        pendingBytes += batch.bytes
+        pendingMessages += batch.messages.count
         sendNext()
     }
 

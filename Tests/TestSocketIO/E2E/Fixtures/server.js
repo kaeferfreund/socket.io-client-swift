@@ -1,6 +1,7 @@
 import { Server } from "socket.io";
 import http from "node:http";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 
 const SECRET = crypto.randomBytes(32).toString("hex");
 
@@ -24,8 +25,9 @@ const readJson = (req) => new Promise((resolve, reject) => {
 });
 
 const lastAuthBySid = new Map();
-const reservedCountBySid = new Map();
-const RESERVED_NAMES = new Set(["connect", "connect_error", "disconnect", "disconnecting"]);
+// EVENT frames as they arrive, by Engine.IO session. The decoder of the server
+// rejects reserved names, so no listener would ever see one.
+const eventFramesByEngineSid = new Map();
 let totalConnections = 0;
 // Counts raw socket.io CONNECT frames as observed at the engine.io layer.
 // Unlike `totalConnections` (which is per-namespace `io.on("connection")` and
@@ -197,10 +199,20 @@ const httpServer = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: entry ?? null }));
       return;
     }
-    if (url.pathname === "/admin/reserved-count") {
-      const sid = url.searchParams.get("sid");
-      const count = sid ? (reservedCountBySid.get(sid) ?? 0) : -1;
-      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ count }));
+    if (url.pathname === "/admin/event-frames") {
+      const frames = eventFramesByEngineSid.get(url.searchParams.get("sid")) ?? [];
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ frames }));
+      return;
+    }
+    if (url.pathname === "/admin/endless/") {
+      // A gzip response that keeps growing: only a client that measures the
+      // decompressed body while it arrives gets out of it early.
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Encoding": "gzip" });
+      const body = zlib.createGzip();
+      body.pipe(res);
+      const timer = setInterval(() => { body.write("x".repeat(64 * 1024)); body.flush(); }, 5);
+      const giveUp = setTimeout(() => res.destroy(), 30_000);
+      res.on("close", () => { clearInterval(timer); clearTimeout(giveUp); });
       return;
     }
     if (url.pathname === "/admin/connect-count") {
@@ -264,6 +276,10 @@ io.engine.on("connection", (rawSocket) => {
         packet.data.startsWith("0")) {
       connectFrameCount += 1;
     }
+    if (packet.type === "message" && typeof packet.data === "string" && packet.data.startsWith("2")) {
+      const frames = eventFramesByEngineSid.get(rawSocket.id) ?? [];
+      eventFramesByEngineSid.set(rawSocket.id, [...frames, packet.data]);
+    }
   });
 });
 
@@ -276,12 +292,6 @@ io.on("connection", (socket) => {
   });
   totalConnections += 1;
   lastAuthBySid.set(socket.id, socket.handshake.auth);
-  reservedCountBySid.set(socket.id, 0);
-  socket.onAny((eventName) => {
-    if (RESERVED_NAMES.has(eventName)) {
-      reservedCountBySid.set(socket.id, (reservedCountBySid.get(socket.id) ?? 0) + 1);
-    }
-  });
   socket.on("disconnect", () => {});
 
   // Phase 6 E2E: echo any "message" event back via socket.send (which on the

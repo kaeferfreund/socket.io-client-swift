@@ -23,7 +23,15 @@ private final class RegressionEngineClient: NSObject, SocketEngineClient {
 private final class RegressionTransport: EngineWebSocketTransport {
     var onEvent: ((EngineWebSocketEvent) -> Void)?
     var isWritable = true
-    var sentMessageCount: UInt64 = 0
+    /// Every look at the counter finds progress until `progress` is used up, so a
+    /// stall test does not depend on how fast the machine is.
+    var progress = 0, looks = 0
+    private var sent: UInt64 = 0
+    var sentMessageCount: UInt64 {
+        looks += 1
+        if progress > 0 { progress -= 1; sent += 1 }
+        return sent
+    }
     var texts = [String]()
     var hold = false
     var held = [(Result<Void, Error>) -> Void]()
@@ -154,19 +162,21 @@ final class SocketEngineRegressionTest: XCTestCase {
     /// JS lets its write buffer drain; only a write without progress is given up.
     func testAGracefulCloseWaitsForASlowLinkButNotForADeadOne() {
         let engine = webSocketEngine()
-        engine.engineQueue.sync { engine.retirementDeadline = 0.1; transport.hold = true }
+        engine.engineQueue.sync {
+            engine.retirementDeadline = 0.01
+            transport.hold = true
+            transport.progress = 5
+        }
         engine.write("last", withType: .message, withData: []); drain(engine)
         engine.disconnect(reason: "io client disconnect"); drain(engine)
         XCTAssertEqual(transport.texts.suffix(2), ["4last", "1"])
 
-        for _ in 0..<4 {
-            Thread.sleep(forTimeInterval: 0.06)
-            engine.engineQueue.sync { transport.sentMessageCount += 1 }
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while engine.engineQueue.sync(execute: { transport.aborts }) == 0, Date() < deadline { usleep(5_000) }
+        engine.engineQueue.sync {
+            XCTAssertEqual(transport.aborts, 1)
+            XCTAssertEqual(transport.looks, 6, "given up at the first look without progress, not before")
         }
-        engine.engineQueue.sync { XCTAssertEqual(transport.aborts, 0, "the link is slow, not dead") }
-        let deadline = Date(timeIntervalSinceNow: 3)
-        while engine.engineQueue.sync(execute: { transport.aborts }) == 0, Date() < deadline { usleep(10_000) }
-        engine.engineQueue.sync { XCTAssertEqual(transport.aborts, 1) }
     }
 
     /// The close code explains why the writes behind it failed.

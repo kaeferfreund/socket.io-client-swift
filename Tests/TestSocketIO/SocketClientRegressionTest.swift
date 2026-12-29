@@ -342,32 +342,33 @@ final class SocketClientRegressionTest: XCTestCase {
     func testALegacyTimeoutWithdrawsTheBufferedPacketAndEndsWithTheAnswer() throws {
         final class Payload: NSObject {}
         var answers = [[Any]]()
-        queue.sync { socket.emitWithAck("buffered").timingOut(after: 0.05) { answers.append($0) } }
+        queue.sync { socket.emitWithAck("buffered").timingOut(after: 0.4) { answers.append($0) } }
         settle()
         XCTAssertEqual(socket.testRetainedBuffers.sendPackets, 1)
         let waited = expectation(description: "timeout")
-        queue.asyncAfter(deadline: .now() + 0.15) { waited.fulfill() }
-        wait(for: [waited], timeout: 2)
+        queue.asyncAfter(deadline: .now() + 0.6) { waited.fulfill() }
+        wait(for: [waited], timeout: 10)
         XCTAssertEqual(answers.count, 1)
         XCTAssertEqual(answers.first as? [String], [SocketAckStatus.noAck.rawValue])
         XCTAssertEqual(socket.testRetainedBuffers.sendPackets, 0, "JS withdraws a timed-out packet")
 
         try connect()
-        queue.sync { socket.emitWithAck("sent").timingOut(after: 0.05) { answers.append($0) } }
+        queue.sync { socket.emitWithAck("sent").timingOut(after: 0.4) { answers.append($0) } }
         settle()
         let id = try XCTUnwrap(sent.last.flatMap { Int($0.dropFirst().prefix { $0.isNumber }) })
         try receive("3\(id)[\"done\"]")
         XCTAssertEqual(answers.last as? [String], ["done"])
         let later = expectation(description: "past the timeout")
-        queue.asyncAfter(deadline: .now() + 0.15) { later.fulfill() }
-        wait(for: [later], timeout: 2)
+        queue.asyncAfter(deadline: .now() + 0.6) { later.fulfill() }
+        wait(for: [later], timeout: 10)
         XCTAssertEqual(answers.count, 2)
     }
 
     // MARK: Growth
 
     /// Withdrawing timed-out packets searched the whole buffer for each of
-    /// them: 20 000 took minutes. Compared with itself, so a slow machine passes.
+    /// them: 20 000 took minutes. Compared with itself, in CPU time of this thread
+    /// (`queue.sync` runs here), so neither a slow nor a busy machine fails it.
     func testWithdrawingBufferedPacketsStaysLinear() {
         func seconds(_ count: Int) -> Double {
             make([])
@@ -376,14 +377,15 @@ final class SocketClientRegressionTest: XCTestCase {
             }
             settle()
             XCTAssertEqual(socket.testRetainedBuffers.sendPackets, count)
-            let start = DispatchTime.now().uptimeNanoseconds
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             queue.sync { for id in 0..<count { socket.dropBufferedEmit(ack: id) } }
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+            let elapsed = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
             XCTAssertEqual(socket.testRetainedBuffers.sendPackets, 0)
             return elapsed
         }
+        func best(_ count: Int) -> Double { (0..<3).map { _ in seconds(count) }.min()! }
         _ = seconds(500)
-        let small = max(seconds(2_000), 0.0005), large = seconds(16_000)
+        let small = max(best(2_000), 0.0005), large = best(16_000)
         XCTAssertLessThan(large / small, 32, "8 times the packets must not take 64 times as long")
     }
 }

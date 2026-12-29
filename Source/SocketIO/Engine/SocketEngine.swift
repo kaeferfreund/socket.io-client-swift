@@ -55,6 +55,7 @@ open class SocketEngine: NSObject,
     /// enforced at this layer. Unlimited by default, like the JS client.
     internal private(set) var bufferLimits = SocketBufferLimits.unlimited
     private var configurationError: String?
+    private var urlError: String?
 
     /// Server cookies are opt-in and never use the application's shared cookie store.
     public private(set) var withCredentials = false
@@ -63,8 +64,14 @@ open class SocketEngine: NSObject,
     /// Kept across reconnects and polling-to-WebSocket upgrades, not across engines.
     /// The engine stores and sends these cookies itself on every transport;
     /// Foundation's cookie handling is off for its requests.
-    internal let credentialCookies = URLSessionConfiguration.ephemeral.httpCookieStorage
-        .map(SocketCookieJar.init(storage:))
+    ///
+    /// Turning `.withCredentials` off replaces the jar instead of only emptying
+    /// it: a response still in flight keeps storing into the jar it was sent
+    /// with, which nothing reads any more.
+    internal private(set) var credentialCookies = SocketEngine.makeCookieJar()
+    private static func makeCookieJar() -> SocketCookieJar? {
+        URLSessionConfiguration.ephemeral.httpCookieStorage.map(SocketCookieJar.init(storage:))
+    }
     internal var credentialCookieStorage: HTTPCookieStorage? { credentialCookies?.storage }
     /// The delegate of the current polling session, kept to update its redirect cookies.
     internal weak var pollingProxy: SocketSessionDelegateProxy?
@@ -113,8 +120,10 @@ open class SocketEngine: NSObject,
     /// The manager reads this from its own queue; native transport state is always
     /// inspected on engineQueue, including while a polling upgrade is in progress.
     public var writable: Bool {
+        // JS keeps writing over polling while the WebSocket candidate is only
+        // being probed; the transport pauses once the probe is confirmed.
         let read = {
-            self.connected && !self.closed && !self.hasPingExpired && !self.probing && !self.fastUpgrade &&
+            self.connected && !self.closed && !self.hasPingExpired && !self.fastUpgrade &&
                 (self.polling ? !self.waitingForPost :
                     (self.wsConnected && self.webSocketTransport?.isWritable == true))
         }
@@ -200,9 +209,30 @@ open class SocketEngine: NSObject,
 
     // Monotonic deadlines do not drift with wall-clock changes. Only an Engine.IO
     // OPEN or PING resets the v4 heartbeat, never an application message.
-    internal var heartbeatNow: () -> DispatchTime = { .now() }
+    // The clock keeps running while the device sleeps: `DispatchTime.now()`
+    // stops there, so a session the server gave up on during standby would
+    // still look alive after waking up.
+    internal var heartbeatNow: () -> DispatchTime {
+        get { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; return _heartbeatNow }
+        set { heartbeatLock.lock(); _heartbeatNow = newValue; heartbeatLock.unlock() }
+    }
+    private var _heartbeatNow: () -> DispatchTime = SocketEngine.monotonicNowIncludingSleep
+    private static func monotonicNowIncludingSleep() -> DispatchTime {
+        #if canImport(Darwin)
+        return DispatchTime(uptimeNanoseconds: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))
+        #else
+        return .now()
+        #endif
+    }
+    /// Every emit asks whether the heartbeat has expired. Waiting for
+    /// `engineQueue` each time would tie the caller to whatever the engine is
+    /// busy with, so this much of the state is guarded by a lock. It is written
+    /// on `engineQueue` only, except for `heartbeatExpired`.
+    private let heartbeatLock = NSLock()
+    /// Set while the connection is open.
     private var heartbeatDeadline: UInt64?
     private var heartbeatExpired = false
+    /// Changes with every ping and with the end of the connection.
     private var heartbeatToken: UInt64 = 0
     private var heartbeatWork: DispatchWorkItem?
     private var pingInterval: Int?
@@ -213,6 +243,25 @@ open class SocketEngine: NSObject,
     private var pendingCloseReason: String?
     private(set) var probeWait = ProbeWaitQueue()
     private var secure = false
+
+    /// Run by `_connect()` once the previous connection is closed and before
+    /// the next one starts, so its owner can tell the callbacks of both apart.
+    private var attemptWillStart: (() -> Void)?
+
+    /// Must be called before `connect()`.
+    internal func prepareAttempt(_ willStart: @escaping () -> Void) {
+        engineQueue.socketAsync { self.attemptWillStart = willStart }
+    }
+
+    /// Must be called after `connect()`. A subclass may replace `connect()`
+    /// without calling super; its attempt starts here then.
+    internal func startPreparedAttempt() {
+        engineQueue.socketAsync {
+            let willStart = self.attemptWillStart
+            self.attemptWillStart = nil
+            willStart?()
+        }
+    }
 
     private static func isSecureScheme(_ url: URL) -> Bool {
         ["https", "wss"].contains(url.scheme?.lowercased() ?? "")
@@ -298,6 +347,7 @@ open class SocketEngine: NSObject,
         // Every request has to be built while the SID below is still current.
         let retiringRequests = graceful && wasPolling && flushPollingQueue
             ? pollingCloseRequests(for: pendingPosts) : []
+        let deadline = retirementDeadline
         sid = ""
         closed = true
         invalidated = true
@@ -323,17 +373,11 @@ open class SocketEngine: NSObject,
             // session's actual POST completions, even though their engine
             // callbacks are now stale. Never read the replacement session here.
             let sender = RetiringPollingSender(session: oldSession, queue: engineQueue,
-                                               requests: retiringRequests, timeout: pollingRetirementDeadline,
+                                               requests: retiringRequests, stallLimit: deadline,
                                                bodyLimit: bufferLimits.maximumPollingResponseBytes)
             retiringSender = sender
             retiringPostGroup.socketNotify(queue: engineQueue) { sender.start() }
-            engineQueue.socketAsyncAfter(deadline: .now() + pollingRetirementDeadline) {
-                // A write stalled at close time must not retain the session
-                // forever or send a close after invalidation when its barrier
-                // eventually drains. Requests this sender starts itself are
-                // bounded individually, at the moment they go out.
-                sender.abandonIfNotStarted()
-            }
+            sender.watchForStall()
         } else {
             oldSession?.invalidateAndCancel()
         }
@@ -341,12 +385,17 @@ open class SocketEngine: NSObject,
         if graceful, !wasPolling, wasWebSocketOpen, let transport = oldTransport {
             // Send Engine.IO's close packet after earlier writes. Detach the old
             // transport first: neither its close nor its completions can affect
-            // a replacement engine connection. Bound even a stalled final write.
+            // a replacement engine connection. JS waits for the writes to drain
+            // however long that takes; only a write that stops making progress
+            // is given up here, so a slow link does not lose queued packets.
+            let settled = SocketFlag()
             transport.sendBatch([.text("1")]) { [weak transport] result in
+                settled.set()
                 if case .success = result { transport?.close(code: 1000, reason: nil) }
                 else { transport?.abort() }
             }
-            engineQueue.socketAsyncAfter(deadline: .now() + 1) { transport.abort() }
+            Self.abortWhenStalled(transport, on: engineQueue, after: deadline,
+                                  sent: transport.sentMessageCount, unless: settled)
         } else {
             oldTransport?.abort()
         }
@@ -366,6 +415,18 @@ open class SocketEngine: NSObject,
             for pending in pendingPosts { pending.completion?() }
         }
         for pending in pendingProbes { pending.completion?() }
+    }
+
+    /// Aborts a retiring transport once a whole `interval` passed without a
+    /// single message leaving it.
+    private static func abortWhenStalled(_ transport: EngineWebSocketTransport, on queue: DispatchQueue,
+                                         after interval: TimeInterval, sent: UInt64, unless settled: SocketFlag) {
+        queue.socketAsyncAfter(deadline: .now() + interval) {
+            guard !settled.isSet else { return }
+            let now = transport.sentMessageCount
+            guard now != sent else { return transport.abort() }
+            abortWhenStalled(transport, on: queue, after: interval, sent: now, unless: settled)
+        }
     }
 
     /// Batches the abandoned polling queue exactly like a live flush would, then
@@ -413,6 +474,9 @@ open class SocketEngine: NSObject,
             // instead of deferring a close that would never run.
             closeAfterUpgradeSettled(overPolling: polling)
         }
+        let willStart = attemptWillStart
+        attemptWillStart = nil
+        willStart?()
 
         DefaultSocketLogger.Logger.log("Starting engine. Server: \(SocketLogRedaction.url(url))", type: SocketEngine.logType)
         DefaultSocketLogger.Logger.log("Handshaking", type: SocketEngine.logType)
@@ -458,12 +522,17 @@ open class SocketEngine: NSObject,
     }
 
     private func createURLs() -> (URL, URL) {
-        if client == nil {
-            return (URL(string: "http://localhost/")!, URL(string: "http://localhost/")!)
-        }
+        let placeholder = URL(string: "http://localhost/")!
+        urlError = nil
+        if client == nil { return (placeholder, placeholder) }
 
-        var urlPolling = URLComponents(string: url.absoluteString)!
-        var urlWebSocket = URLComponents(string: url.absoluteString)!
+        // A URL Foundation cannot take apart or put together again is reported
+        // by `validateConfiguration()` when connecting.
+        guard var urlPolling = URLComponents(string: url.absoluteString) else {
+            urlError = "the server URL is not valid"
+            return (placeholder, placeholder)
+        }
+        var urlWebSocket = urlPolling
         var queryString = ""
 
         // JS `socket.io-client/lib/index.ts`:
@@ -485,8 +554,8 @@ open class SocketEngine: NSObject,
 
         if let connectParams = self.connectParams {
             for (key, value) in connectParams.sorted(by: { $0.key < $1.key }) {
-                let keyEsc = key.urlEncode()!
-                let valueEsc = "\(value)".urlEncode()!
+                let keyEsc = key.urlEncode() ?? ""
+                let valueEsc = "\(value)".urlEncode() ?? ""
 
                 queryString += "&\(keyEsc)=\(valueEsc)"
             }
@@ -508,7 +577,11 @@ open class SocketEngine: NSObject,
         urlWebSocket.percentEncodedQuery = "transport=websocket" + (forceBase64 ? "&b64=1" : "") + suffix + engineIOParam
         urlPolling.percentEncodedQuery = "transport=polling&b64=1" + suffix + engineIOParam
 
-        return (urlPolling.url!, urlWebSocket.url!)
+        guard let pollingURL = urlPolling.url, let webSocketURL = urlWebSocket.url else {
+            urlError = "the server URL or path is not valid"
+            return (placeholder, placeholder)
+        }
+        return (pollingURL, webSocketURL)
     }
 
     private func createWebSocketAndConnect() {
@@ -530,32 +603,48 @@ open class SocketEngine: NSObject,
             maximumPendingMessages: options.maximumPendingMessages)
         let attempt = generation
         webSocketTransport = transport
-        let queue = engineQueue
+        // Like polling responses, the handshake stores into the jar it was sent with.
+        let jar = withCredentials ? credentialCookies : nil
+        // The transport delivers on `engineQueue`. Handling the event at once
+        // keeps a close code ahead of the failed writes that follow it.
         transport.onEvent = { [weak self, weak transport] event in
-            queue.socketAsync { [weak self, weak transport] in
-                guard let self = self, let transport = transport,
-                      self.generation == attempt, !self.closed,
-                      self.webSocketTransport === transport else { return }
-                switch event {
-                case .opened(_, let headers, let responseURL):
-                    if self.withCredentials {
-                        // The cookies belong to the URL that answered the handshake.
-                        self.credentialCookies?.store(responseHeaders: headers, from: responseURL ?? handshakeURL)
-                    }
-                    self.wsConnected = true
-                    self.client?.engineDidWebsocketUpgrade(headers: headers)
-                    self.websocketDidConnect()
-                case .message(.text(let message)):
-                    self.parseEngineMessage(message)
-                case .message(.binary(let data)):
-                    self.parseEngineData(data)
-                case .closed(let code, let reason, let error):
-                    self.websocketDidDisconnect(error: error, reason: reason.flatMap { String(data: $0, encoding: .utf8) },
-                                                closeCode: code)
+            guard let self = self else { return }
+            guard DispatchQueue.getSpecific(key: self.engineQueueKey) != nil else {
+                self.engineQueue.socketAsync { [weak transport] in transport?.onEvent?(event) }
+                return
+            }
+            guard let transport = transport,
+                  self.generation == attempt, !self.closed,
+                  self.webSocketTransport === transport else { return }
+            switch event {
+            case .opened(_, let headers, let responseURL):
+                // The cookies belong to the URL that answered the handshake.
+                jar?.store(responseHeaders: headers, from: responseURL ?? handshakeURL)
+                self.wsConnected = true
+                self.client?.engineDidWebsocketUpgrade(headers: headers)
+                self.websocketDidConnect()
+            case .message(let message):
+                if self.polling { self.handleProbeResponse(message); return }
+                switch message {
+                case .text(let text): self.parseEngineMessage(text)
+                case .binary(let data): self.parseEngineData(data)
                 }
+            case .closed(let code, let reason, let error):
+                self.websocketDidDisconnect(error: error, reason: reason.flatMap { String(data: $0, encoding: .utf8) },
+                                            closeCode: code)
             }
         }
         transport.connect()
+    }
+
+    /// A candidate has to answer the probe before it may carry anything else.
+    /// JS reports any other first packet as a probe error and stays on polling.
+    private func handleProbeResponse(_ message: EngineWebSocketMessage) {
+        guard probing, !fastUpgrade, message == .text("3probe") else {
+            websocketDidDisconnect(error: nil, reason: "probe error")
+            return
+        }
+        parseEngineMessage("3probe")
     }
 
     /// Server order is retained, but only locally configured transports can upgrade.
@@ -564,7 +653,7 @@ open class SocketEngine: NSObject,
     }
 
     private func validateConfiguration() -> String? {
-        if let error = configurationError { return error }
+        if let error = configurationError ?? urlError { return error }
         if let requestTimeout, !requestTimeout.isFinite || requestTimeout <= 0 {
             return "requestTimeout must be a positive finite number of seconds"
         }
@@ -637,8 +726,9 @@ open class SocketEngine: NSObject,
         // cannot be written through a transport paused for an upgrade, so the
         // close waits for `upgrade` or `upgradeError` and the buffer then leaves
         // over whichever transport won. Recording the reason marks the engine as
-        // closing, which is what stops further writes (see `_write`).
-        if polling && (probing || fastUpgrade) {
+        // closing, which is what stops further writes (see `_write`). A probe
+        // that is not confirmed yet pauses nothing: polling closes at once.
+        if polling && fastUpgrade {
             guard pendingCloseReason == nil else { return }
             DefaultSocketLogger.Logger.log("Deferring close until the upgrade settles", type: SocketEngine.logType)
             pendingCloseReason = reason
@@ -807,8 +897,7 @@ open class SocketEngine: NSObject,
         self.pingInterval = interval
         self.pingTimeout = timeout
 
-        // An omitted limit means
-        // we batch without one, which is how this client always behaved.
+        // An omitted limit means we batch without one.
         maxPayload = json["maxPayload"] as? Int
 
         if polling && upgradeWs {
@@ -827,7 +916,7 @@ open class SocketEngine: NSObject,
     private func handlePong(with message: String) {
 
         // We should upgrade
-        if message == "3probe" {
+        if message == "3probe", polling, probing {
             DefaultSocketLogger.Logger.log("Received probe response, should upgrade to WebSockets",
                                            type: SocketEngine.logType)
 
@@ -844,48 +933,61 @@ open class SocketEngine: NSObject,
         client?.engineDidReceivePing()
     }
 
+    private func isCurrentHeartbeat(_ token: UInt64) -> Bool {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        return heartbeatToken == token
+    }
+
     private func cancelHeartbeat() {
-        heartbeatToken &+= 1
         heartbeatWork?.cancel()
         heartbeatWork = nil
+        heartbeatLock.lock()
+        heartbeatToken &+= 1
         heartbeatDeadline = nil
+        heartbeatLock.unlock()
     }
 
     private func checkPings() {
-        guard connected, !closed, !heartbeatExpired else { return }
+        heartbeatLock.lock()
+        let expired = heartbeatExpired
+        heartbeatLock.unlock()
+        guard connected, !closed, !expired else { return }
         cancelHeartbeat()
-        let deadline = heartbeatNow() + .milliseconds((pingInterval ?? 25_000) + pingTimeout)
-        heartbeatDeadline = deadline.uptimeNanoseconds
-        let attempt = generation
+        let interval = DispatchTimeInterval.milliseconds((pingInterval ?? 25_000) + pingTimeout)
+        let deadline = (heartbeatNow() + interval).uptimeNanoseconds
+        heartbeatLock.lock()
+        heartbeatDeadline = deadline
         let token = heartbeatToken
+        heartbeatLock.unlock()
+        let attempt = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.generation == attempt,
                   self.heartbeatToken == token, !self.closed else { return }
+            self.heartbeatLock.lock()
             self.heartbeatExpired = true
+            self.heartbeatLock.unlock()
             self.closeOutEngine(reason: "ping timeout")
         }
         heartbeatWork = work
-        engineQueue.socketAsyncAfter(deadline: deadline, execute: work)
+        engineQueue.socketAsyncAfter(deadline: .now() + interval, execute: work)
     }
 
     public var hasPingExpired: Bool {
-        let read = { () -> Bool in
-            guard self.connected, !self.closed else { return false }
-            if self.heartbeatExpired { return true }
-            guard let deadline = self.heartbeatDeadline,
-                  self.heartbeatNow().uptimeNanoseconds > deadline else { return false }
-            self.heartbeatExpired = true
-            let attempt = self.generation
-            // `read` already holds `self` strongly for the duration of this
-            // call; the close block is bounded by the same attempt/token guards.
-            self.engineQueue.socketAsync {
-                guard self.generation == attempt, self.heartbeatExpired else { return }
-                self.closeOutEngine(reason: "ping timeout")
-            }
-            return true
+        heartbeatLock.lock()
+        guard let deadline = heartbeatDeadline, !heartbeatExpired else {
+            defer { heartbeatLock.unlock() }
+            return heartbeatDeadline != nil
         }
-        if DispatchQueue.getSpecific(key: engineQueueKey) != nil { return read() }
-        return engineQueue.sync(execute: read)
+        guard _heartbeatNow().uptimeNanoseconds > deadline else { heartbeatLock.unlock(); return false }
+        heartbeatExpired = true
+        let token = heartbeatToken
+        heartbeatLock.unlock()
+        engineQueue.socketAsync {
+            guard self.isCurrentHeartbeat(token) else { return }
+            self.closeOutEngine(reason: "ping timeout")
+        }
+        return true
     }
 
     /// Parses raw binary received from engine.io.
@@ -946,13 +1048,31 @@ open class SocketEngine: NSObject,
     }
 
     func dispatchPollingPayload(_ payload: String) {
+        // The first packet may end this attempt and start the next transport;
+        // the rest of the body belongs to the connection that is gone.
+        let attempt = generation
         for packet in SocketEnginePacketCodec.decodePayload(payload) {
-            guard !closed else { break }
+            guard !closed, generation == attempt else { break }
             switch packet {
-            case .success(let value): dispatchDecodedPacket(value)
+            case .success(let value):
+                // Only the WebSocket candidate itself can confirm its probe.
+                if value.type == .pong, polling { client?.engineDidReceivePong(); continue }
+                dispatchDecodedPacket(value)
             case .failure: checkAndHandleEngineError(payload)
             }
         }
+    }
+
+    /// Identity of the current attempt, for callbacks that may outlive it.
+    internal var attemptGeneration: UInt64 { generation }
+
+    /// How long a long poll may stay silent. The server answers it at the next
+    /// ping at the latest, so with a `pingInterval` of a minute or more the
+    /// native 60 seconds would end a healthy connection.
+    internal var pollingReadTimeout: TimeInterval? {
+        guard requestTimeout == nil, let pingInterval else { return nil }
+        let heartbeat = Double(pingInterval + pingTimeout) / 1000
+        return heartbeat > 60 ? heartbeat : nil
     }
 
     /// Starts a new attempt with independent session, POST barrier and callback identity.
@@ -985,7 +1105,9 @@ open class SocketEngine: NSObject,
         waitingForPoll = false
         waitingForPost = false
         cancelHeartbeat()
+        heartbeatLock.lock()
         heartbeatExpired = false
+        heartbeatLock.unlock()
         pingInterval = nil
         pingTimeout = 0
         pendingCloseReason = nil
@@ -1020,11 +1142,9 @@ open class SocketEngine: NSObject,
 
     /// Called when the engine should set its configs from a given configuration.
     ///
-    /// The configuration replaces the previous one: credentials and trust
-    /// settings it omits (`.cookies`, `.extraHeaders`, `.connectParams`,
-    /// `.withCredentials`, `.sessionDelegate`, `.clientCertificate`,
-    /// `.security`, `.requestTimeout`) are reset to their defaults, so always
-    /// pass the complete configuration, as `SocketManager` does.
+    /// The configuration replaces the previous one: every option it omits is
+    /// reset to its default, so always pass the complete configuration, as
+    /// `SocketManager` does.
     ///
     /// parameter config: The `SocketIOClientConfiguration` that should be used to set the configs.
     open func setConfigs(_ config: SocketIOClientConfiguration) {
@@ -1041,6 +1161,18 @@ open class SocketEngine: NSObject,
         sessionDelegate = nil
         tlsConfiguration = .systemDefault
         withCredentials = false
+        forceBase64 = false
+        addTrailingSlash = true
+        transports = [.polling, .websocket]
+        tryAllTransports = false
+        rememberUpgrade = false
+        forcePolling = false
+        forceWebsockets = false
+        socketPath = "/engine.io/"
+        webSocketOptions = SocketWebSocketOptions()
+        bufferLimits = .unlimited
+        timestampRequests = nil
+        timestampParam = "t"
         // An https/wss URL is never downgraded by `.secure(false)`; the URL
         // scheme decides, as in engine.io-client.
         let schemeIsSecure = SocketEngine.isSecureScheme(url)
@@ -1100,7 +1232,10 @@ open class SocketEngine: NSObject,
         // Server-set cookies are credentials too: without `.withCredentials`
         // the jar is unused, and a later session (possibly another user's)
         // must not inherit what an earlier one stored.
-        if !withCredentials { credentialCookies?.removeAll() }
+        if !withCredentials {
+            credentialCookies?.removeAll()
+            credentialCookies = Self.makeCookieJar()
+        }
         // The live polling session follows redirects with the current cookies.
         pollingProxy?.requestCookies = requestCookies
         // Normalize after all options: configuration ordering must not matter.
@@ -1150,7 +1285,10 @@ open class SocketEngine: NSObject,
         // so a `send()` after `close()` never produces a packet — including
         // while the close is deferred behind an upgrade.
         guard connected, !closed, pendingCloseReason == nil else { completion?(); return }
-        guard !probing else {
+        // JS `flush()` stops while `upgrading`, i.e. from the confirmed probe
+        // until the switch. Until then packets, including heartbeats, keep
+        // going over polling, so a slow candidate delays nothing.
+        guard !fastUpgrade else {
             probeWait.append((msg, type, data, rawBinary, completion))
             return
         }
@@ -1304,8 +1442,10 @@ open class SocketEngine: NSObject,
         performPollingWrite(message, withType: type, withData: datas, completion: completion)
     }
 
-    /// Internal test seam; production polling retirement remains bounded to one second.
-    internal var pollingRetirementDeadline: TimeInterval = 1
+    /// How long a closing connection may go without progress before its last
+    /// packets are given up. JS waits without a limit; a dead link must not keep
+    /// the session alive forever. Internal test seam.
+    internal var retirementDeadline: TimeInterval = 30
 
     /// Supplies an isolated session for lifecycle tests without opening a network request.
     internal func setTestSession(_ value: URLSession?) { session = value }
@@ -1325,6 +1465,12 @@ open class SocketEngine: NSObject,
     }
 }
 
+/// A flag shared by closures on one queue.
+private final class SocketFlag {
+    private(set) var isSet = false
+    func set() { isSet = true }
+}
+
 /// One request of a retiring polling session, with the write completions of the
 /// packets it carries.
 private struct RetiringPollingRequest {
@@ -1337,25 +1483,44 @@ private struct RetiringPollingRequest {
 /// Engine.IO permits only one POST per session at a time.
 ///
 /// Every method runs on the engine queue it is constructed with, and the session
-/// is retired exactly once. The per-request bound is armed when the request goes
-/// out, so a slow earlier POST cannot consume the budget of the close after it.
+/// is retired exactly once. JS waits for its buffer to drain without a limit; here
+/// the session is given up only after `stallLimit` seconds without any progress,
+/// so a slow link still delivers what was queued.
 private final class RetiringPollingSender {
     private let session: URLSession
     private let queue: DispatchQueue
     private let requests: [RetiringPollingRequest]
-    private let timeout: TimeInterval
+    private let stallLimit: TimeInterval
     private let bodyLimit: Int
     private var index = 0
     private var started = false
     private var finished = false
 
-    init(session: URLSession, queue: DispatchQueue, requests: [RetiringPollingRequest], timeout: TimeInterval,
+    init(session: URLSession, queue: DispatchQueue, requests: [RetiringPollingRequest], stallLimit: TimeInterval,
          bodyLimit: Int) {
         self.session = session
         self.queue = queue
         self.requests = requests
-        self.timeout = timeout
+        self.stallLimit = stallLimit
         self.bodyLimit = bodyLimit
+    }
+
+    /// Bounds a stalled POST, both one that was already in flight when the engine
+    /// closed and those this sender starts itself.
+    func watchForStall(lastSent: Int64 = -1, lastIndex: Int = -1) {
+        let queue = self.queue
+        queue.socketAsyncAfter(deadline: .now() + stallLimit) {
+            guard !self.finished else { return }
+            let check = SocketUncheckedSendableBox { (sent: Int64) in
+                guard !self.finished else { return }
+                guard sent != lastSent || self.index != lastIndex else { return self.finish(cancelling: true) }
+                self.watchForStall(lastSent: sent, lastIndex: self.index)
+            }
+            self.session.getAllTasks { tasks in
+                let sent = tasks.reduce(Int64(0)) { $0 &+ $1.countOfBytesSent }
+                queue.socketAsync { check.value(sent) }
+            }
+        }
     }
 
     /// Called once the retiring session's own POST barrier has drained.
@@ -1363,13 +1528,6 @@ private final class RetiringPollingSender {
         guard !started, !finished else { return }
         started = true
         sendNext()
-    }
-
-    /// Called at the barrier deadline: a POST that was already in flight when the
-    /// engine closed never settled, so nothing more may be written on this session.
-    func abandonIfNotStarted() {
-        guard !started else { return }
-        finish(cancelling: true)
     }
 
     private func sendNext() {
@@ -1380,8 +1538,8 @@ private final class RetiringPollingSender {
         let attempt = index
         // The task's completion deliberately retains this sender: once the
         // barrier's notify block has run, nothing else holds it, and the chain
-        // has to survive as far as the close packet. The per-request bound below
-        // always cancels the task, so the retain is always released.
+        // has to survive as far as the close packet. `watchForStall` cancels a
+        // task that hangs, so the retain is always released.
         let delivery = SocketQueueWork(queue: queue) {
             guard !self.finished, self.index == attempt else { return }
             for completion in entry.completions { completion() }
@@ -1402,11 +1560,6 @@ private final class RetiringPollingSender {
             task = session.dataTask(with: entry.request, completionHandler: complete)
         }
         task.resume()
-        queue.socketAsyncAfter(deadline: .now() + timeout) { [weak task] in
-            guard !self.finished, self.index == attempt else { return }
-            task?.cancel()
-            self.finish(cancelling: true)
-        }
     }
 
     private func finish(cancelling: Bool) {

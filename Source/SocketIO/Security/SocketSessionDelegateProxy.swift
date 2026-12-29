@@ -34,7 +34,9 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
     private let requestCookiesLock = NSLock()
 
     /// Tasks whose redirect chain has left the origin of their first request.
-    private var leftFirstOrigin = Set<Int>()
+    /// Held weakly: a task created with a completion handler ends without
+    /// `didCompleteWithError`, so nothing else would remove it here.
+    private let leftFirstOrigin = NSHashTable<URLSessionTask>.weakObjects()
     private let leftFirstOriginLock = NSLock()
 
     internal init(tlsConfiguration: SocketTLSConfiguration,
@@ -116,9 +118,11 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
         #endif
     }
 
-    /// Scheme, host and effective port; nil for a URL without a host.
+    /// Scheme, host and effective port; nil for a URL without a host or with a
+    /// scheme this client does not speak.
     static func origin(of url: URL?) -> String? {
         guard let url = url, let scheme = url.scheme?.lowercased(),
+              ["http", "https", "ws", "wss"].contains(scheme),
               let host = SocketCookieScope.normalizedHost(url.host) else {
             return nil
         }
@@ -182,11 +186,11 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
 
     /// Records the hops of a redirect and returns whether the chain of `task`
     /// has left the origin of its first request at any point.
-    private func chainHasLeftFirstOrigin(_ task: Int, firstOrigin: String?, hops: [URL?]) -> Bool {
+    private func chainHasLeftFirstOrigin(_ task: URLSessionTask, firstOrigin: String?, hops: [URL?]) -> Bool {
         let leaves = firstOrigin == nil || hops.contains { Self.origin(of: $0) != firstOrigin }
         leftFirstOriginLock.lock()
         defer { leftFirstOriginLock.unlock() }
-        if leaves { leftFirstOrigin.insert(task) }
+        if leaves { leftFirstOrigin.add(task) }
         return leftFirstOrigin.contains(task)
     }
 
@@ -209,7 +213,6 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
         // A refused redirect is not offered to an external delegate.
         guard Self.followedStatuses.contains(status), !refuses(request) else { once.call(nil); return }
         let cookies = SocketUncheckedSendableBox(requestCookies)
-        let taskIdentifier = task.taskIdentifier
         let finish: @Sendable (URLRequest?) -> Void = { [self] candidate in
             // Checked again: an external delegate may return another request.
             guard var candidate = candidate, !refuses(candidate) else { once.call(nil); return }
@@ -217,7 +220,7 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
             // with the first change of origin: a later hop back (A -> B -> A)
             // does not restore them. URLSession drops Authorization even on a
             // redirect to the same origin, so it is put back from the first request.
-            let leftFirstOrigin = chainHasLeftFirstOrigin(taskIdentifier, firstOrigin: firstOrigin,
+            let leftFirstOrigin = chainHasLeftFirstOrigin(task, firstOrigin: firstOrigin,
                                                           hops: [currentURL, candidate.url])
             for field in ["Authorization", "Proxy-Authorization"] {
                 if leftFirstOrigin {
@@ -265,9 +268,6 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        leftFirstOriginLock.lock()
-        leftFirstOrigin.remove(task.taskIdentifier)
-        leftFirstOriginLock.unlock()
         finishBoundedBody(for: task.taskIdentifier, error: error)
         #if canImport(ObjectiveC)
         (forwardingDelegate as? URLSessionTaskDelegate)?.urlSession?(session, task: task, didCompleteWithError: error)
@@ -292,7 +292,7 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         boundedBodyLock.lock()
-        guard var body = boundedBodies[dataTask.taskIdentifier] else {
+        guard let body = boundedBodies[dataTask.taskIdentifier] else {
             boundedBodyLock.unlock()
             completionHandler(.allow)
 
@@ -305,7 +305,6 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
             body.overflow = SocketBufferLimitError(buffer: .pollingResponse, limit: body.limit,
                                                    attempted: Int(clamping: announced), measuringBytes: true)
         }
-        boundedBodies[dataTask.taskIdentifier] = body
         let refused = body.overflow != nil
         boundedBodyLock.unlock()
 
@@ -316,7 +315,7 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
     /// cap, so an unannounced oversized body is never fully retained.
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         boundedBodyLock.lock()
-        guard var body = boundedBodies[dataTask.taskIdentifier], body.overflow == nil else {
+        guard let body = boundedBodies[dataTask.taskIdentifier], body.overflow == nil else {
             boundedBodyLock.unlock()
 
             return
@@ -326,7 +325,6 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
             body.overflow = SocketBufferLimitError(buffer: .pollingResponse, limit: body.limit,
                                                    attempted: body.data.count + data.count, measuringBytes: true)
             body.data = Data()
-            boundedBodies[dataTask.taskIdentifier] = body
             boundedBodyLock.unlock()
             dataTask.cancel()
 
@@ -334,7 +332,6 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
         }
 
         body.data.append(data)
-        boundedBodies[dataTask.taskIdentifier] = body
         boundedBodyLock.unlock()
     }
 
@@ -366,7 +363,8 @@ internal class SocketSessionDelegateProxy: NSObject, URLSessionDataDelegate {
 }
 
 /// One polling response body accumulated under a byte cap.
-private struct SocketBoundedBody {
+/// A reference, so that appending a chunk does not copy the chunks before it.
+private final class SocketBoundedBody {
     let limit: Int
     let completion: (Data?, URLResponse?, Error?) -> Void
     var data = Data()

@@ -151,7 +151,7 @@ public struct SocketBufferLimits : Equatable, Sendable {
         maximumRecoveryReplayPackets > 0 && maximumRecoveryReplayBytes > 0 &&
         maximumUnparsedPackets > 0 && maximumUnparsedBytes > 0 &&
         maximumPollingResponseBytes > 0 &&
-        (binaryReconstructionTimeout.isInfinite || binaryReconstructionTimeout > 0)
+        binaryReconstructionTimeout > 0
     }
 
     /// `true` when nothing has been configured, so every enforcement point can

@@ -377,6 +377,8 @@ final class SocketNativeEngineTest: XCTestCase {
         XCTAssertEqual(completed, 1)
     }
 
+    /// JS keeps writing over polling while the candidate is only being probed;
+    /// writes wait once the probe succeeded and polling is being paused.
     func testFailedUpgradeKeepsHealthyPollingAndFlushesBufferedWrites() {
         let client = NativeEngineClient()
         let engine = NativePollingTestEngine(client: client, url: url, config: [])
@@ -384,9 +386,15 @@ final class SocketNativeEngineTest: XCTestCase {
         engine.webSocketTransportFactory = { _ in candidate }
         engine.engineQueue.sync { engine.parseEngineMessage(upgradeHandshake) }
         candidate.onEvent?(.opened(protocol: nil)); drain(engine)
-        engine.write("held", withType: .message, withData: []); drain(engine)
+        engine.write("probing", withType: .message, withData: []); drain(engine)
         XCTAssertTrue(engine.probing)
+        XCTAssertTrue(engine.pollingWrites.contains("4probing"))
+        engine.engineQueue.sync { engine.waitingForPoll = true }
+        candidate.onEvent?(.message(.text("3probe"))); drain(engine)
+        engine.write("held", withType: .message, withData: []); drain(engine)
+        XCTAssertTrue(engine.fastUpgrade)
         XCTAssertFalse(engine.writable)
+        XCTAssertFalse(engine.pollingWrites.contains("4held"))
         candidate.onEvent?(.closed(code: nil, reason: nil, error: EngineWebSocketError.closed)); drain(engine)
         XCTAssertTrue(engine.connected)
         XCTAssertTrue(engine.polling)
@@ -449,6 +457,8 @@ final class SocketNativeEngineTest: XCTestCase {
         engine.webSocketTransportFactory = { _ in candidate }
         engine.engineQueue.sync { engine.parseEngineMessage(upgradeHandshake) }
         candidate.onEvent?(.opened(protocol: nil)); drain(engine)
+        engine.engineQueue.sync { engine.waitingForPoll = true }
+        candidate.onEvent?(.message(.text("3probe"))); drain(engine)
         engine.write("held", withType: .message, withData: []); drain(engine)
         engine.disconnect(reason: "io client disconnect"); drain(engine)
         XCTAssertFalse(engine.closed)
@@ -597,13 +607,13 @@ final class SocketNativeEngineTest: XCTestCase {
         engine.webSocketTransportFactory = { _ in candidate }
         engine.engineQueue.sync { engine.parseEngineMessage(upgradeHandshake) }
         candidate.onEvent?(.opened(protocol: nil)); drain(engine)
-        engine.write("new", withType: .message, withData: []); drain(engine)
         engine.engineQueue.sync {
             engine.postWait = [("4old", nil)]
             engine.waitingForPoll = true
             engine.waitingForPost = true
         }
         candidate.onEvent?(.message(.text("3probe"))); drain(engine)
+        engine.write("new", withType: .message, withData: []); drain(engine)
         engine.engineQueue.sync {
             engine.doFastUpgrade()
             XCTAssertTrue(engine.polling)

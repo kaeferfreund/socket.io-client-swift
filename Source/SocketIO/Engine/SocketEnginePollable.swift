@@ -192,6 +192,7 @@ extension SocketEnginePollable {
 
         var req = createPollingRequest(for: urlPollingWithSid)
         addHeaders(to: &req)
+        if let timeout = (self as? SocketEngine)?.pollingReadTimeout { req.timeoutInterval = timeout }
 
         doLongPoll(for: req)
     }
@@ -253,6 +254,7 @@ extension SocketEnginePollable {
 
     func doLongPoll(for req: URLRequest) {
         waitingForPoll = true
+        let attempt = (self as? SocketEngine)?.attemptGeneration
 
         doRequest(for: req) {[weak self] data, res, err in
             guard let this = self, this.polling, !this.closed else { return }
@@ -275,10 +277,11 @@ extension SocketEnginePollable {
 
             DefaultSocketLogger.Logger.log("Got polling response", type: "SocketEnginePolling")
 
-            if let str = String(data: data, encoding: .utf8) {
-                this.parsePollingMessage(str)
-            }
+            // Invalid UTF-8 becomes U+FFFD, as in the browser's response text.
+            this.parsePollingMessage(String(decoding: data, as: UTF8.self))
 
+            // A failed handshake may have started the next transport already.
+            guard (this as? SocketEngine)?.attemptGeneration == attempt else { return }
             this.waitingForPoll = false
 
             if this.fastUpgrade {
@@ -313,7 +316,8 @@ extension SocketEnginePollable {
 
         doRequest(for: req) {[weak self] data, res, err in
             guard let this = self, !this.closed else { return }
-            guard let res = res as? HTTPURLResponse, res.statusCode == 200 else {
+            // A response over the configured limit carries status 200 and an error.
+            guard err == nil, let res = res as? HTTPURLResponse, res.statusCode == 200 else {
                 if let err = err {
                     DefaultSocketLogger.Logger.error(err.localizedDescription, type: "SocketEnginePolling")
                 } else {

@@ -7,10 +7,12 @@ import Foundation
 internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
     internal var onEvent: ((EngineWebSocketEvent) -> Void)?
 
-    /// Defaults bound queued payload memory, not Engine.IO polling maxPayload.
-    internal static let defaultMaximumPendingBytes = 16 * 1024 * 1024
-    internal static let defaultMaximumPendingBatches = 1024
-    internal static let defaultMaximumPendingMessages = 4096
+    /// Unlimited like the JS client's buffer; `.webSocketOptions` can bound it.
+    internal static let defaultMaximumPendingBytes = Int.max
+    internal static let defaultMaximumPendingBatches = Int.max
+    internal static let defaultMaximumPendingMessages = Int.max
+
+    internal private(set) var sentMessageCount: UInt64 = 0
 
     internal var isWritable: Bool {
         assertQueue()
@@ -33,11 +35,12 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
     private var state: State = .idle
     private var generation: UInt64 = 0
     private var connection: EngineWebSocketConnection?
-    private var batches = [Batch]()
+    private var batches = SocketKeyedQueue<Batch>()
     private var pendingBytes = 0
     private var pendingMessages = 0
-    private var sendToken: UUID?
-    private var receiveToken: UUID?
+    private var sendToken: UInt64?
+    private var receiveToken: UInt64?
+    private var lastToken: UInt64 = 0
 
     /// Factory injection makes lifecycle races testable without a network server.
     /// The factory must return a fresh connection/session/task for every attempt.
@@ -57,7 +60,7 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
     deinit {
         // Safety net only. Normal lifecycle uses close/abort/finish explicitly.
         let abandoned = connection
-        let pending = batches
+        let pending = batches.removeAll()
         queue.socketAsync {
             abandoned?.onEvent = nil
             abandoned?.cancel()
@@ -159,7 +162,8 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
         guard state == .open, receiveToken == nil, let connection = connection else { return }
         let attempt = generation
         let identity = ObjectIdentifier(connection)
-        let token = UUID()
+        lastToken &+= 1
+        let token = lastToken
         receiveToken = token
         let queue = self.queue
         connection.receive { [weak self] result in
@@ -184,14 +188,15 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
         let identity = ObjectIdentifier(connection)
         // Empty batches finish in order without sending an empty wire message.
         while let batch = batches.first, batch.index == batch.messages.count {
-            batches.removeFirst()
+            _ = batches.removeFirst()
             pendingBytes -= batch.bytes
             pendingMessages -= batch.messages.count
             batch.completion(.success(()))
             guard isCurrent(attempt, identity), sendToken == nil else { return }
         }
-        guard let batch = batches.first else { return }
-        let token = UUID()
+        guard var batch = batches.first else { return }
+        lastToken &+= 1
+        let token = lastToken
         sendToken = token
         let queue = self.queue
         connection.send(batch.messages[batch.index]) { [weak self] error in
@@ -202,7 +207,9 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
                     // Never replay a partially delivered batch on another connection.
                     self.finish(code: nil, reason: nil, error: error)
                 } else {
-                    self.batches[0].index += 1
+                    self.sentMessageCount &+= 1
+                    batch.index += 1
+                    self.batches.replaceFirst(with: batch)
                     self.sendNext()
                 }
             }
@@ -215,7 +222,7 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
         let oldConnection = connection
         let code = code ?? oldConnection?.closeDetails.code
         let reason = reason ?? oldConnection?.closeDetails.reason
-        let pending = batches
+        let pending = batches.removeAll()
         // Every transport end passes through here: log the native detail before
         // the connection is torn down, so a dropped socket can be diagnosed.
         let native = error.map { $0 as NSError }
@@ -229,7 +236,6 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
             type: "URLSessionWebSocketTransport")
         state = .closed
         connection = nil
-        batches.removeAll(keepingCapacity: false)
         pendingBytes = 0
         pendingMessages = 0
         sendToken = nil

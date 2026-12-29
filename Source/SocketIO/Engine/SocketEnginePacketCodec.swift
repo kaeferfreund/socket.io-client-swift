@@ -39,22 +39,28 @@ enum SocketEnginePacketCodec {
         switch encoded {
         case .binary: return .success(.init(type: .message, data: encoded))
         case .text(let text):
-            let bytes = Array(text.utf8)
-            guard let first = bytes.first else { return .failure(.parserError) }
-            if first == 98 {
-                return .success(.init(type: .message, data: .binary(decodeBase64(text.utf16.dropFirst().map { UInt8(truncatingIfNeeded: $0) }))))
-            }
-            guard first >= 48, first <= 54,
-                  let type = SocketEnginePacketType(rawValue: Int(first - 48)) else { return .failure(.parserError) }
-            let data: EngineWebSocketMessage? = bytes.count == 1 ? nil : .text(String(decoding: bytes.dropFirst(), as: UTF8.self))
-            return .success(.init(type: type, data: data))
+            return decode(Substring(text).utf8)
         }
+    }
+
+    private static func decode(_ record: Substring.UTF8View) -> Result<SocketEnginePacket, SocketEnginePacketCodecError> {
+        guard let first = record.first else { return .failure(.parserError) }
+        let body = Substring(record.dropFirst())
+        if first == 98 {
+            // Anything but canonical Base64 takes the tolerant path.
+            let data = Data(base64Encoded: Data(body.utf8))
+                ?? decodeBase64(body.utf16.map { UInt8(truncatingIfNeeded: $0) })
+            return .success(.init(type: .message, data: .binary(data)))
+        }
+        guard first >= 48, first <= 54,
+              let type = SocketEnginePacketType(rawValue: Int(first - 48)) else { return .failure(.parserError) }
+        return .success(.init(type: type, data: body.isEmpty ? nil : .text(String(body))))
     }
 
     static func decodePayload(_ payload: String) -> [Result<SocketEnginePacket, SocketEnginePacketCodecError>] {
         var packets = [Result<SocketEnginePacket, SocketEnginePacketCodecError>]()
-        for record in payload.components(separatedBy: "\u{1e}") {
-            let packet = decode(.text(record))
+        for record in Substring(payload).utf8.split(separator: 0x1E, omittingEmptySubsequences: false) {
+            let packet = decode(record)
             packets.append(packet)
             if case .failure = packet { break }
         }

@@ -2,6 +2,10 @@ import Foundation
 
 /// Native WebSocket resource limits. These are independent of the server's
 /// Engine.IO `maxPayload`, which bounds HTTP polling POSTs only.
+///
+/// The outgoing queue is unlimited by default, like the JavaScript client's:
+/// a burst of packets waits for the network instead of ending the connection.
+/// With a configured `maximumPending…` limit, exceeding it is a transport error.
 public struct SocketWebSocketOptions {
     public var maximumMessageSize: Int
     public var maximumPendingBytes: Int
@@ -9,9 +13,9 @@ public struct SocketWebSocketOptions {
     public var maximumPendingMessages: Int
 
     public init(maximumMessageSize: Int = 16 * 1024 * 1024,
-                maximumPendingBytes: Int = 16 * 1024 * 1024,
-                maximumPendingBatches: Int = 1024,
-                maximumPendingMessages: Int = 4096) {
+                maximumPendingBytes: Int = .max,
+                maximumPendingBatches: Int = .max,
+                maximumPendingMessages: Int = .max) {
         self.maximumMessageSize = maximumMessageSize
         self.maximumPendingBytes = maximumPendingBytes
         self.maximumPendingBatches = maximumPendingBatches

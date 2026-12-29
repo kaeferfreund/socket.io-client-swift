@@ -1,8 +1,10 @@
 name: Swift
 
+# A branch with a pull request runs once, for the pull request: the hosted
+# runners with the newest Xcode are scarce, and a second run doubles the wait.
 on:
   push:
-    branches: [ "**" ]
+    branches: [ master ]
   pull_request:
   workflow_dispatch:
 

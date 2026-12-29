@@ -431,6 +431,35 @@ io.of("/abc").on("connection", (socket) => {
   socket.emit("handshake", socket.handshake);
 });
 
+// Behaviour seen by ClientRegressionE2ETest. The counters answer over the same
+// socket, so the client can assert on what really arrived here.
+io.of("/regression").on("connection", (socket) => {
+  let counted = 0;
+  socket.on("kick", () => socket.disconnect());
+  socket.on("half-emoji", () => socket.emit("half-emoji", "\ud83d"));
+  socket.on("count", () => { counted += 1; });
+  socket.on("counted", (ack) => ack(counted));
+  // Counts ACK frames on the wire: the server's own ack callback runs once only.
+  socket.on("ask-me", () => {
+    let frames = 0;
+    socket.conn.on("packet", (packet) => {
+      if (typeof packet.data === "string" && packet.data.startsWith("3/regression,")) { frames += 1; }
+    });
+    socket.emit("question", () => {});
+    setTimeout(() => socket.emit("ack-frames", frames), 200);
+  });
+  // A question with text as its last argument, then a drop and a missed event.
+  socket.on("lose-connection", () => {
+    socket.join("lost");
+    socket.emit("news", "first");
+    socket.emit("question", "some text", () => {});
+    setTimeout(() => {
+      socket.conn.close();
+      setTimeout(() => io.of("/regression").to("lost").emit("news", "missed"), 100);
+    }, 200);
+  });
+});
+
 httpServer.listen(0, "127.0.0.1", () => {
   const port = httpServer.address().port;
   console.log(`READY port=${port} secret=${SECRET}`);

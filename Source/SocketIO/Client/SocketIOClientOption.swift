@@ -375,7 +375,7 @@ public enum SocketIOClientOption : ClientOption {
     ///
     /// - parameter lhs: Left operand to compare.
     /// - parameter rhs: Right operand to compare.
-    /// - returns: `true` if the two are the same option.
+    /// - returns: `true` if the two are the same option, whatever values they carry.
     public static func ==(lhs: SocketIOClientOption, rhs: SocketIOClientOption) -> Bool {
         return lhs.description == rhs.description
     }

@@ -154,7 +154,8 @@ internal indirect enum SocketValueSnapshot: Sendable {
         case let value as String: self = .string(value)
         case let value as NSNumber: self = .number(value.copy() as! NSNumber)
         case let value as Data:
-            self = .binary(value.withUnsafeBytes { Data($0) })
+            // A value already; several placeholders may refer to one attachment.
+            self = .binary(value)
         case let value as [Any]:
             self = .array(try value.map { try Self($0, depth: depth + 1) })
         case let value as [String: Any]:

@@ -43,26 +43,9 @@ public enum SocketAckStatus : String {
     }
 }
 
-private struct SocketAck : Hashable {
-    let ack: Int
-    var callback: AckCallback!
-
-    init(ack: Int) {
-        self.ack = ack
-    }
-
-    init(ack: Int, callback: @escaping AckCallback) {
-        self.ack = ack
-        self.callback = callback
-    }
-
-    func hash(into hasher: inout Hasher) {
-        ack.hash(into: &hasher)
-    }
-
-    fileprivate static func ==(lhs: SocketAck, rhs: SocketAck) -> Bool {
-        return lhs.ack == rhs.ack
-    }
+private struct SocketAck {
+    let callback: AckCallback
+    let timer: DispatchWorkItem?
 }
 
 class SocketAckManager {
@@ -82,7 +65,7 @@ class SocketAckManager {
     /// releasing it, so a callback that registers another acknowledgement (the
     /// documented re-entrancy of `cancelTimedAck(_:fireWith:)`) cannot deadlock.
     private let lock = NSLock()
-    private var acks = Set<SocketAck>(minimumCapacity: 1)
+    private var acks = [Int: SocketAck]()
 
     // MARK: Phase 9 — parallel timed-ack storage
     //
@@ -96,35 +79,38 @@ class SocketAckManager {
 
     private struct TimedAckEntry {
         let callback: (Error?, [Any]) -> Void
-        let identity: UUID
+        let identity: UInt64
         let notifyOnDisconnect: Bool
         var timer: DispatchWorkItem?
     }
 
     private var timedAcks: [Int: TimedAckEntry] = [:]
+    private var lastIdentity: UInt64 = 0
 
-    func addAck(_ ack: Int, callback: @escaping AckCallback) {
+    func addAck(_ ack: Int, callback: @escaping AckCallback, timer: DispatchWorkItem? = nil) {
         lock.lock()
-        acks.insert(SocketAck(ack: ack, callback: callback))
+        acks[ack] = SocketAck(callback: callback, timer: timer)
         lock.unlock()
     }
 
     /// Should be called on handle queue
     func executeAck(_ ack: Int, with items: [Any]) {
         lock.lock()
-        let entry = acks.remove(SocketAck(ack: ack))
+        let entry = acks.removeValue(forKey: ack)
         lock.unlock()
 
+        entry?.timer?.cancel()
         entry?.callback(items)
     }
 
     /// Should be called on handle queue
     func timeoutAck(_ ack: Int) {
         lock.lock()
-        let entry = acks.remove(SocketAck(ack: ack))
+        let entry = acks.removeValue(forKey: ack)
         lock.unlock()
 
-        entry?.callback?([SocketAckStatus.noAck.rawValue])
+        entry?.timer?.cancel()
+        entry?.callback([SocketAckStatus.noAck.rawValue])
     }
 
     /// Add a timed ack. Caller MUST be on `queue` (the owning client's
@@ -141,9 +127,16 @@ class SocketAckManager {
                      callback: @escaping (Error?, [Any]) -> Void,
                      timeout: Double,
                      notifyOnDisconnect: Bool = true) {
-        let identity = UUID()
         lock.lock()
         timedAcks[id]?.timer?.cancel()
+        lastIdentity &+= 1
+        let identity = lastIdentity
+        // An unlimited wait needs neither a timer nor a work item.
+        guard timeout != .infinity else {
+            timedAcks[id] = TimedAckEntry(callback: callback, identity: identity,
+                                          notifyOnDisconnect: notifyOnDisconnect, timer: nil)
+            return lock.unlock()
+        }
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             // Already on `queue`. Removal is the one-shot signal; if another
@@ -162,10 +155,8 @@ class SocketAckManager {
         }
         timedAcks[id] = TimedAckEntry(callback: callback, identity: identity,
                                       notifyOnDisconnect: notifyOnDisconnect,
-                                      timer: timeout == .infinity ? nil : workItem)
+                                      timer: workItem)
         lock.unlock()
-        // No queued timer or captured work item is needed for an infinite wait.
-        guard timeout != .infinity else { return }
         let bounded = timeout.isFinite ? min(max(0, timeout), 2_147_483.647) : 0
         queue.socketAsyncAfter(deadline: .now() + bounded, execute: workItem)
     }

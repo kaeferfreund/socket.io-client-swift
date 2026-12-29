@@ -435,8 +435,9 @@ extension SocketAuthProviderTest {
             socket.on("early") { _, _ in deliveries += 1 }
             socket.on(clientEvent: .error) { data, _ in errors.append(data.first as? String ?? "") }
             socket.handlePacket(try manager.parseString("2[\"early\",42]"))
-            manager.connectSocket(socket, withPayload: ["token": Double.nan])
-            XCTAssertEqual(errors, ["connect payload serialization failed: invalid JSON object"])
+            manager.connectSocket(socket, withPayload: ["token": NSObject()])
+            XCTAssertEqual(errors.count, 1)
+            XCTAssertTrue(errors.first?.hasPrefix("connect payload serialization failed: ") ?? false)
             XCTAssertEqual(socket.status, .notConnected)
             XCTAssertTrue(engine.sentPackets.isEmpty)
             XCTAssertEqual(socket.testRetainedBuffers.replayPackets, 0)

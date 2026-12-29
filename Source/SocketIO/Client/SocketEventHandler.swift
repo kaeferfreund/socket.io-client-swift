@@ -37,6 +37,15 @@ public struct SocketEventHandler {
     /// The actual handler function.
     public let callback: NormalCallback
 
+    /// Registered with `on(clientEvent:)`: server events do not reach it.
+    internal var isClientEvent = false
+
+    internal init(event: String, id: UUID, callback: @escaping NormalCallback) {
+        self.event = event
+        self.id = id
+        self.callback = callback
+    }
+
     // MARK: Methods
 
     /// Causes this handler to be executed.

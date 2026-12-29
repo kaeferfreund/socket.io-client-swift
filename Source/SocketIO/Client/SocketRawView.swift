@@ -62,7 +62,7 @@ public final class SocketRawView : NSObject {
     /// - parameter items: The items to send with this event. Send an empty array to send no data.
     @objc
     public func emit(_ event: String, with items: [Any]) {
-        socket.emit([event] + items, binary: false)
+        socket.emitThroughQueue([event] + items, binary: false)
     }
 
     /// Sends a message to the server, requesting an ack.
@@ -127,12 +127,10 @@ public final class SocketRawView : NSObject {
 /// ack.rawEmitView.with(myObject)
 /// ```
 public final class SocketRawAckView : NSObject {
-    private unowned let socket: SocketIOClient
-    private let ackNum: Int
+    private let emitter: SocketAckEmitter
 
-    init(socket: SocketIOClient, ackNum: Int) {
-        self.socket = socket
-        self.ackNum = ackNum
+    init(emitter: SocketAckEmitter) {
+        self.emitter = emitter
     }
 
     /// Call to ack receiving this event.
@@ -142,13 +140,7 @@ public final class SocketRawAckView : NSObject {
     ///
     /// - parameter items: A variable number of items to send when acking.
     public func with(_ items: SocketData...) {
-        guard ackNum != -1 else { return }
-
-        do {
-            socket.emit(try items.map({ try $0.socketRepresentation() }), ack: ackNum, binary: false, isAck: true)
-        } catch {
-            socket.handleClientEvent(.error, data: [ackNum, items, error])
-        }
+        emitter.send(items, binary: false)
     }
 
     /// Call to ack receiving this event.
@@ -156,8 +148,6 @@ public final class SocketRawAckView : NSObject {
     /// - parameter items: An array of items to send when acking. Use `[]` to send nothing.
     @objc
     public func with(_ items: [Any]) {
-        guard ackNum != -1 else { return }
-
-        socket.emit(items, ack: ackNum, binary: false, isAck: true)
+        emitter.send(encodable: items, binary: false)
     }
 }

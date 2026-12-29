@@ -68,7 +68,37 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     private var anyOutgoingListeners: [(id: UUID, handler: (SocketAnyEvent) -> ())] = []
 
     /// The array of handlers for this socket.
-    public private(set) var handlers = [SocketEventHandler]()
+    public var handlers: [SocketEventHandler] {
+        handlerLock.lock()
+        defer { handlerLock.unlock() }
+        return handlerList
+    }
+    private var handlerList = [SocketEventHandler]()
+    /// The same handlers by event name, in the same order: an incoming event
+    /// must not look at every handler of the socket.
+    private var handlersByEvent = [String: [SocketEventHandler]]()
+    private let handlerLock = NSLock()
+
+    private func addHandler(_ handler: SocketEventHandler) {
+        handlerLock.lock()
+        handlerList.append(handler)
+        handlersByEvent[handler.event, default: []].append(handler)
+        handlerLock.unlock()
+    }
+
+    private func removeHandlers(of event: String, where matches: (SocketEventHandler) -> Bool = { _ in true }) {
+        handlerLock.lock()
+        handlerList.removeAll { $0.event == event && matches($0) }
+        handlersByEvent[event]?.removeAll(where: matches)
+        if handlersByEvent[event]?.isEmpty == true { handlersByEvent[event] = nil }
+        handlerLock.unlock()
+    }
+
+    private func handlers(of event: String) -> [SocketEventHandler] {
+        handlerLock.lock()
+        defer { handlerLock.unlock() }
+        return handlersByEvent[event] ?? []
+    }
 
     /// The manager for this socket.
     public private(set) weak var manager: SocketManagerSpec?
@@ -149,6 +179,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         let ack: Int?
         let binary: Bool
         let completion: (() -> ())?
+        /// Counted against the send buffer's byte limit.
+        var bytes = 0
     }
 
     /// A queued packet awaiting acknowledgement, retried until the budget is
@@ -163,9 +195,13 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         let writeCompletion: (() -> Void)?
         let cancellation: SocketAsyncAckState?
         let binary: Bool
+        /// Counted against the retry queue's byte limit.
+        let bytes: Int
         var tryCount = 0
         var pending = false
         var ackID: Int?
+        /// The session the current attempt was sent in.
+        var session: UInt64 = 0
     }
 
     /// Emits made while `retries` is active, in the order they were made.
@@ -177,7 +213,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// The queue survives a disconnect and drains (force) on the next CONNECT.
     ///
     /// Guarded by a lock for the same reason as `sendBuffer`.
-    private var retryQueue = [RetriableEmit]()
+    private var retryQueue = SocketKeyedQueue<RetriableEmit>()
     private let retryQueueLock = NSLock()
     private var retryQueueSeq = 0
 
@@ -190,7 +226,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     ///
     /// Guarded by a lock rather than a queue because `emit` runs on the caller's
     /// thread while the flush runs on `handleQueue`.
-    private var sendBuffer = [BufferedEmit]()
+    private var sendBuffer = SocketKeyedQueue<BufferedEmit>()
     private let sendBufferLock = NSLock()
     /// Accumulated estimated payload bytes of `sendBuffer`, maintained with it
     /// so the limit check does not re-walk every buffered payload.
@@ -260,6 +296,22 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// accept the server's reply, including for a namespace joined through
     /// `joinNamespace()` or `SocketManager.connectSocket(_:withPayload:)`.
     private var namespaceRequested = false
+
+    /// Counts the sessions the server has opened for this socket. What belongs
+    /// to one session (a received event's acknowledgement, an attempt of the
+    /// retry queue) must not be mistaken for part of the next.
+    internal var sessionGeneration: UInt64 {
+        ackIdLock.lock()
+        defer { ackIdLock.unlock() }
+        return _sessionGeneration
+    }
+    private var _sessionGeneration: UInt64 = 0
+
+    /// The manager's attempt in which this socket left a session. While other
+    /// namespaces keep that connection open, events of the old session can still
+    /// arrive after the app joined again; the server sends none for the new
+    /// session before its CONNECT, so they must not be buffered for it.
+    private var leftSessionInAttempt: UInt64?
 
     // MARK: Initializers
 
@@ -399,6 +451,11 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// `.disconnect` client event fires synchronously from super, and any observer
     /// that reconnects would otherwise send stale pid/offset.
     open func clearRecoveryState() {
+        guard manager != nil else { return resetRecoveryState() }
+        performOnHandleQueue { [weak self] in self?.resetRecoveryState() }
+    }
+
+    private func resetRecoveryState() {
         _pid = nil
         _lastOffset = nil
         recovered = false
@@ -428,9 +485,11 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     }
 
     /// Records the last arg as `_lastOffset` if this is a socket with a known pid
-    /// and the last arg is a String not exceeding the byte cap.
-    private func captureOffsetIfNeeded(from args: [Any]) {
-        guard _pid != nil else { return }
+    /// and the last arg is a String not exceeding the byte cap. In JS the last
+    /// argument of an event that asks for an acknowledgement is the ack function,
+    /// so such an event never carries an offset.
+    private func captureOffsetIfNeeded(from args: [Any], ack: Int) {
+        guard _pid != nil, ack == -1 else { return }
         guard let last = args.last as? String else { return }
         guard last.utf8.count <= SocketIOClient.socketStateRecoveryMaxOffsetBytes else {
             DefaultSocketLogger.Logger.log(
@@ -456,8 +515,13 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             }
         }
 
-        for handler in handlers where handler.event == event {
-            handler.executeCallback(with: data, withAck: ack, withSocket: self)
+        // One emitter for all handlers: an event is acknowledged once. A server
+        // event does not reach handlers of a client event with the same name.
+        let handlers = self.handlers(of: event)
+        guard !handlers.isEmpty else { return }
+        let emitter = SocketAckEmitter(socket: self, ackNum: ack)
+        for handler in handlers where isInternalMessage || !handler.isClientEvent {
+            handler.callback(data, emitter)
         }
     }
 
@@ -482,8 +546,11 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                 )
                 DefaultSocketLogger.Logger.error(error.description, type: logType)
                 clearReceiveBuffer()
+                // Before the event: what follows in the same attempt must not
+                // be delivered with a gap in front of it.
+                if let manager = manager as? SocketManager { manager.failAttempt() }
+                else { manager?.engine?.disconnect(reason: "transport error") }
                 handleClientEvent(.error, data: [error])
-                manager?.engine?.disconnect(reason: "transport error")
 
                 return
             }
@@ -502,7 +569,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         for event in bufferedEvents {
             guard status == .connected else { break }
             handleEvent(event.event, data: event.data, isInternalMessage: false, withAck: event.ack)
-            captureOffsetIfNeeded(from: event.data)
+            captureOffsetIfNeeded(from: event.data, ack: event.ack)
         }
     }
 
@@ -531,9 +598,19 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     open func didConnect(toNamespace namespace: String, payload: [String: Any]?) {
         guard status != .connected else { return }
 
+        establishSession(namespace: namespace, payload: payload)
+    }
+
+    /// JS `Socket.onconnect()`.
+    private func establishSession(namespace: String, payload: [String: Any]?) {
         connectTimeoutWork?.cancel()
         connectTimeoutWork = nil
         namespaceRequested = false
+        leftSessionInAttempt = nil
+        ackIdLock.lock()
+        _sessionGeneration &+= 1
+        let session = _sessionGeneration
+        ackIdLock.unlock()
         awaitingConnectResolution = false
         DefaultSocketLogger.Logger.log("Socket connected", type: logType)
         sid = payload?["sid"] as? String
@@ -550,17 +627,25 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             connectData = [namespace, ["recovered": recovered]]
         }
 
-        status = .connected
+        if status != .connected { status = .connected }
         flushReceiveBuffer()
-        guard status == .connected else { return }
+        guard isInSession(session) else { return }
         // JS `onconnect()`: buffered packets go out before the `connect` event,
         // so a handler that emits does not overtake what was queued before it.
-        flushSendBuffer()
+        flushSendBuffer(in: session)
+        guard isInSession(session) else { return }
         // JS `onconnect()` also drains the retry queue (force) here — a packet
         // whose ack was lost with the previous session is resent, and an emit
         // from a connect handler queues behind the drain instead of racing it.
         drainRetriableQueueOnConnect()
+        // An outgoing listener may have disconnected during the flush. JS then
+        // reports `connect` after `disconnect`; here the session just ends.
+        guard isInSession(session) else { return }
         handleClientEvent(.connect, data: connectData)
+    }
+
+    private func isInSession(_ session: UInt64) -> Bool {
+        status == .connected && sessionGeneration == session
     }
 
     private var connectTimeoutWork: DispatchWorkItem?
@@ -650,10 +735,26 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// resolution belonged to the dead transport: a late result must neither
     /// send old credentials on the next one nor abort the parked socket.
     /// A `.connecting` socket stays parked and is rejoined on the next open.
+    /// So does a namespace requested without `connect()`.
     internal func connectAttemptLostTransport() {
         guard status != .connected else { return }
         retireConnectResolution()
-        namespaceRequested = false
+    }
+
+    /// Whether the manager joins this namespace when the engine opens.
+    internal var shouldJoinOnOpen: Bool {
+        (status == .connecting && active) || (namespaceRequested && status != .connected)
+    }
+
+    /// Whether the server may hold a session for this socket.
+    internal var mayHaveServerSession: Bool { status == .connected || namespaceRequested }
+
+    /// The manager is gone, so nothing can reach the server any more. Settles
+    /// what callers are still waiting for.
+    internal func managerWasReleased() {
+        clearSendBuffer()
+        clearRetriableQueue()
+        ackHandlers.clearTimedAcks(reason: .disconnected)
     }
 
     /// The manager is about to request this namespace (CONNECT).
@@ -709,12 +810,28 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // queue (`_addToQueue`), ack or not.
             if enqueueRetriableIfActive(mapped, userAck: nil, completion: completion) { return }
 
-            emit(mapped, completion: completion)
+            emit(mapped, normalized: true, completion: completion)
         } catch {
             DefaultSocketLogger.Logger.error("Error creating socketRepresentation for emit: \(event): \(error)",
                                              type: logType)
 
             handleClientEvent(.error, data: [event, items, error])
+        }
+    }
+
+    /// An emit without acknowledgement or completion that does not come through
+    /// `emit(_:with:)`: `rawEmitView` and `SocketManager.emitAll`. JS sends every
+    /// nonvolatile emit through the retry queue when `retries` is set.
+    func emitThroughQueue(_ items: [Any], binary: Bool = true) {
+        guard activeRetries > 0 else { return emit(items, binary: binary) }
+        do {
+            let mapped = try SocketPacket.jsonSafeEmitData(items, allowBinary: binary)
+            if !enqueueRetriableIfActive(mapped, userAck: nil, binary: binary) {
+                emit(mapped, binary: binary, normalized: true)
+            }
+        } catch {
+            DefaultSocketLogger.Logger.error("Error encoding emit: \(error)", type: logType)
+            handleClientEvent(.error, data: [error])
         }
     }
 
@@ -786,7 +903,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                 let id = self.allocateAckId()
                 self.ackHandlers.addTimedAck(id, on: queue, callback: ack,
                                             timeout: .infinity, notifyOnDisconnect: false)
-                self.emit(mapped, ack: id)
+                self.emit(mapped, ack: id, normalized: true)
             }
         } catch {
             DefaultSocketLogger.Logger.error("Error creating socketRepresentation for emit: \(event): \(error)",
@@ -912,8 +1029,11 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
 
     internal func emitVolatile(event: String, items: [SocketData],
                                ack: @escaping (Error?, [Any]) -> Void) {
+        guard manager != nil else { return ack(SocketAckError.disconnected, []) }
         performOnHandleQueue { [weak self] in
-            guard let self = self, let manager = self.manager else { return }
+            guard let self = self, let manager = self.manager else {
+                return ack(SocketAckError.disconnected, [])
+            }
             guard !self.failIfReserved([event]) else {
                 ack(NSError(domain: "SocketIO.Emit", code: 1,
                             userInfo: [NSLocalizedDescriptionKey: "Reserved event name: " + event]), [])
@@ -935,7 +1055,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                 }, timeout: timeout, notifyOnDisconnect: timeout.isFinite)
                 // Use the writability decision above. No retry queue, nor a second
                 // drop decision after registering an untimed acknowledgement.
-                if writable { self.emit(mapped, ack: id) }
+                if writable { self.emit(mapped, ack: id, normalized: true) }
             } catch {
                 self.handleClientEvent(.error, data: [event, items, error])
                 ack(error, [])
@@ -948,6 +1068,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
               binary: Bool = true,
               isAck: Bool = false,
               volatile: Bool = false,
+              normalized: Bool = false,
               completion: (() -> ())? = nil
     ) {
         // wrap the completion handler so it always runs async via handlerQueue
@@ -983,18 +1104,17 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         }
 
         // Last-resort encoder gate. The public entry points already validated
-        // (and normalized) their payload so their acks can carry the error;
-        // this covers the paths that build `[Any]` directly — `rawEmitView`,
-        // the Objective-C ack views — and guarantees nothing unencodable is
-        // ever buffered or written. Re-validating an already-normalized array
-        // is a no-op.
+        // (and normalized) their payload so their acks can carry the error, and
+        // say so with `normalized`; this covers the paths that build `[Any]`
+        // directly and guarantees nothing unencodable is ever buffered or written.
         let data: [Any]
         do {
-            data = try SocketPacket.jsonSafeEmitData(unsafeData, allowBinary: binary)
+            data = normalized ? unsafeData : try SocketPacket.jsonSafeEmitData(unsafeData, allowBinary: binary)
         } catch {
             DefaultSocketLogger.Logger.error("Error encoding emit: \(error)", type: logType)
 
             wrappedCompletion?()
+            if !isAck, let ack = ack { settleUnsentAck(ack, with: error) }
             handleClientEvent(.error, data: [error])
 
             return
@@ -1041,7 +1161,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                             isAck: Bool,
                             completion: (() -> ())?
     ) {
-        let packet = SocketPacket.packetFromEmit(data, id: ack ?? -1, nsp: nsp, ack: isAck, checkForBinary: binary)
+        let packet = SocketPacket.packetFromEmit(data, id: ack ?? -1, nsp: nsp, ack: isAck, checkForBinary: binary,
+                                                 normalized: true)
         let str: String
         do {
             str = try packet.encodedPacketString()
@@ -1052,6 +1173,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             DefaultSocketLogger.Logger.error("Refusing to send an unencodable packet: \(error)", type: logType)
 
             completion?()
+            if !isAck, let ack = ack { settleUnsentAck(ack, with: error) }
             handleClientEvent(.error, data: [error])
 
             return
@@ -1077,18 +1199,26 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
 
     /// Sends everything that was emitted while the socket was not connected, in
     /// the order it was emitted. JS `emitBuffered()`.
-    private func flushSendBuffer() {
+    ///
+    /// Takes one packet at a time: an outgoing listener can end the session, and
+    /// what has not been sent by then stays buffered, with its acknowledgement.
+    private func flushSendBuffer(in session: UInt64) {
         sendBufferLock.lock()
-        let buffered = sendBuffer
-        sendBuffer.removeAll(keepingCapacity: false)
-        sendBufferBytes = 0
+        var remaining = sendBuffer.count
         sendBufferLock.unlock()
 
-        guard !buffered.isEmpty else { return }
+        guard remaining > 0 else { return }
 
-        DefaultSocketLogger.Logger.log("Flushing \(buffered.count) buffered emit(s)", type: logType)
+        DefaultSocketLogger.Logger.log("Flushing \(remaining) buffered emit(s)", type: logType)
 
-        for entry in buffered {
+        while remaining > 0, isInSession(session) {
+            remaining -= 1
+            sendBufferLock.lock()
+            let next = sendBuffer.removeFirst(key: sendBuffer.first?.ack)
+            if let next = next { sendBufferBytes = max(0, sendBufferBytes - next.bytes) }
+            sendBufferLock.unlock()
+
+            guard let entry = next else { return }
             sendPacket(entry.data,
                        ack: entry.ack,
                        binary: entry.binary,
@@ -1102,30 +1232,28 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         sendBufferLock.lock()
         defer { sendBufferLock.unlock() }
 
-        return Set(sendBuffer.compactMap({ $0.ack }))
+        return Set(sendBuffer.keys)
+    }
+
+    /// Discards everything waiting in the send buffer.
+    private func clearSendBuffer() {
+        sendBufferLock.lock()
+        defer { sendBufferLock.unlock() }
+
+        sendBuffer.removeAll()
+        sendBufferBytes = 0
     }
 
     /// Drops a buffered packet whose ack will never be waited on again.
     ///
     /// JS does this inside the ack timeout (`_registerAckCallback`), so an emit
     /// that already timed out is not delivered later by a reconnect.
-    /// Discards everything waiting in the send buffer.
-    private func clearSendBuffer() {
-        sendBufferLock.lock()
-        defer { sendBufferLock.unlock() }
-
-        sendBuffer.removeAll(keepingCapacity: false)
-        sendBufferBytes = 0
-    }
-
     func dropBufferedEmit(ack: Int) {
         sendBufferLock.lock()
         defer { sendBufferLock.unlock() }
 
-        for entry in sendBuffer where entry.ack == ack {
-            sendBufferBytes = max(0, sendBufferBytes - SocketBufferLimits.retainedBytes(of: entry.data))
-        }
-        sendBuffer.removeAll(where: { $0.ack == ack })
+        guard let entry = sendBuffer.remove(key: ack) else { return }
+        sendBufferBytes = max(0, sendBufferBytes - entry.bytes)
     }
 
     // MARK: - Gate R1 — bounded application buffers
@@ -1153,7 +1281,9 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             }
             sendBufferBytes = total
         }
-        sendBuffer.append(entry)
+        var entry = entry
+        entry.bytes = bytes
+        sendBuffer.append(entry, key: entry.ack)
         sendBufferLock.unlock()
 
         return nil
@@ -1169,17 +1299,20 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         DefaultSocketLogger.Logger.error(error.description, type: logType)
 
         completion?()
-        if let ack = ack {
-            // `cancelTimedAck(fireWith:)` is the one-shot fire site the timeout
-            // and disconnect paths use, so the caller cannot be notified twice.
-            // Every acknowledgement-carrying emit reaches this funnel from
-            // inside `performOnHandleQueue`, i.e. already on the owning
-            // `handleQueue`; the hop is only for a caller that built its own id.
-            performOnHandleQueue { [weak self] in
-                self?.ackHandlers.cancelTimedAck(ack, fireWith: error)
-            }
-        }
+        if let ack = ack { settleUnsentAck(ack, with: error) }
         handleClientEvent(.error, data: [error])
+    }
+
+    /// Ends the acknowledgement of a packet that will never be sent.
+    ///
+    /// `cancelTimedAck(fireWith:)` is the one-shot fire site the timeout and
+    /// disconnect paths use, so the caller cannot be notified twice. The legacy
+    /// `emitWithAck(_:).timingOut` callback has no error and gets `NO ACK`.
+    private func settleUnsentAck(_ ack: Int, with error: Error) {
+        performOnHandleQueue { [weak self] in
+            self?.ackHandlers.cancelTimedAck(ack, fireWith: error)
+            self?.ackHandlers.timeoutAck(ack)
+        }
     }
 
     // MARK: - Retry queue (JS `retries` option)
@@ -1264,7 +1397,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         let queueId = retryQueueSeq
         retryQueue.append(RetriableEmit(queueId: queueId, data: data, userAck: userAck,
                                         attemptTimeout: timeout, writeCompletion: writeCompletion,
-                                        cancellation: cancellation, binary: binary))
+                                        cancellation: cancellation, binary: binary, bytes: bytes),
+                          key: queueId)
         cancellation?.registerQueue(queueId)
         retryQueueLock.unlock()
 
@@ -1283,22 +1417,27 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// when the socket is connected. A pending (unacknowledged) head is
     /// skipped unless `force` is set, which is what a CONNECT uses to resend
     /// a packet whose ack may have been lost with the previous session.
+    ///
+    /// Nothing is sent once the heartbeat has expired: the engine is about to
+    /// close, and the next CONNECT sends the head.
     private func drainRetriableQueue(force: Bool) {
-        guard status == .connected else { return }
+        guard status == .connected, manager?.engine?.hasPingExpired != true else { return }
 
         retryQueueLock.lock()
-        guard !retryQueue.isEmpty else {
+        guard var head = retryQueue.first else {
             retryQueueLock.unlock()
             return
         }
 
-        var head = retryQueue[0]
         if head.cancellation?.isCancelled == true {
             retryQueueLock.unlock()
             cancelRetriableEmit(queueId: head.queueId)
             return
         }
-        if head.pending && !force {
+        // `force` resends what the previous session may have lost. An attempt
+        // made in this session, by a listener that ran just before, is in flight.
+        let session = sessionGeneration
+        if head.pending && (!force || head.session == session) {
             retryQueueLock.unlock()
             return
         }
@@ -1308,7 +1447,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         head.pending = true
         head.tryCount += 1
         head.ackID = id
-        retryQueue[0] = head
+        head.session = session
+        retryQueue.replaceFirst(with: head)
         retryQueueLock.unlock()
         if let oldID = supersededAckID { ackHandlers.cancelTimedAck(oldID) }
 
@@ -1358,7 +1498,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                 var retried = head
                 retried.pending = false
                 retried.ackID = nil
-                retryQueue[0] = retried
+                retryQueue.replaceFirst(with: retried)
                 retryQueueLock.unlock()
                 drainRetriableQueue(force: false)
                 return
@@ -1387,14 +1527,11 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// Removing before invoking user code makes late ACKs and reentrant emits safe.
     private func cancelRetriableEmit(queueId: Int) {
         retryQueueLock.lock()
-        guard let index = retryQueue.firstIndex(where: { $0.queueId == queueId }) else {
+        guard let entry = retryQueue.remove(key: queueId) else {
             retryQueueLock.unlock()
             return
         }
-        let entry = retryQueue.remove(at: index)
-        if !bufferLimits.isUnlimited {
-            retryQueueBytes = max(0, retryQueueBytes - SocketBufferLimits.retainedBytes(of: entry.data))
-        }
+        retryQueueBytes = max(0, retryQueueBytes - entry.bytes)
         retryQueueLock.unlock()
         if let id = entry.ackID {
             ackHandlers.cancelTimedAck(id)
@@ -1432,8 +1569,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// packet must not reach the successor session.
     private func clearRetriableQueue() {
         retryQueueLock.lock()
-        let dropped = retryQueue
-        retryQueue.removeAll(keepingCapacity: false)
+        let dropped = retryQueue.removeAll()
         retryQueueBytes = 0
         retryQueueLock.unlock()
 
@@ -1454,12 +1590,9 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
 
     /// Removes the head and its byte accounting. Caller holds `retryQueueLock`.
     private func removeRetryQueueHeadLocked() {
-        guard !retryQueue.isEmpty else { return }
+        guard let head = retryQueue.removeFirst(key: retryQueue.first?.queueId) else { return }
 
-        if !bufferLimits.isUnlimited {
-            retryQueueBytes = max(0, retryQueueBytes - SocketBufferLimits.retainedBytes(of: retryQueue[0].data))
-        }
-        retryQueue.removeFirst()
+        retryQueueBytes = max(0, retryQueueBytes - head.bytes)
     }
 
     /// Returns `true` if the first element of `data` is a reserved event name.
@@ -1548,11 +1681,12 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
                 // is not subscribed to the manager and drops every packet.
                 // Buffering here would hand the events to a later session.
                 guard wantsNamespace else { return }
+                if let left = leftSessionInAttempt, left == (manager as? SocketManager)?.connectionAttempt { return }
                 bufferReceivedEvent(packet)
             } else {
                 guard status == .connected else { return }
                 handleEvent(packet.event, data: packet.args, isInternalMessage: false, withAck: packet.id)
-                captureOffsetIfNeeded(from: packet.args)
+                captureOffsetIfNeeded(from: packet.args, ack: packet.id)
             }
         case .ack, .binaryAck:
             handleAck(packet.id, data: packet.data)
@@ -1560,15 +1694,24 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // A server CONNECT must not revive a namespace the app left: it
             // would flush the send buffer and fire `.connect` for a socket the
             // app disconnected (JS drops packets for unsubscribed sockets).
+            let payload = packet.data.first as? [String: Any]
+            if status == .connected {
+                // The app left and joined again before the server had answered
+                // the first CONNECT: its second answer is the session that is
+                // alive now. JS runs `onconnect()` for every CONNECT.
+                guard let newSid = payload?["sid"] as? String, newSid != sid else { return }
+                establishSession(namespace: nsp, payload: payload)
+                return
+            }
             guard wantsNamespace else { return }
             // JS-aligned with `socket.io-client/lib/socket.ts` `onpacket`: a
             // CONNECT without a `sid` means an incompatible server, so
             // fire `connect_error` instead of connecting.
-            if (packet.data.isEmpty || (packet.data[0] as? [String: Any])?["sid"] as? String == nil) {
+            if payload?["sid"] as? String == nil {
                 abortPendingConnect()
                 handleClientEvent(.connectError, data: [SocketIOClient.v2ServerConnectErrorMessage])
             } else {
-                didConnect(toNamespace: nsp, payload: packet.data.isEmpty ? nil : packet.data[0] as? [String: Any])
+                didConnect(toNamespace: nsp, payload: payload)
             }
         case .disconnect:
             // Like CONNECT: a namespace the app is not joining or using is not
@@ -1578,7 +1721,9 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // clears `subs` (and therefore `active`) before emitting the
             // disconnect event — see `socket.io-client/lib/socket.ts`
             // `onserverdisconnect` ("io server disconnect").
+            // `destroy()` also closes a manager without active sockets.
             active = false
+            (manager as? SocketManager)?.closeIfNoSocketIsActive()
             didDisconnect(reason: "io server disconnect")
         case .error:
             guard wantsNamespace || status == .connected else { return }
@@ -1587,13 +1732,19 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // connect; the manager will not auto-rejoin without explicit
             // `socket.connect()`, so `active` must reflect that.
             active = false
+            // Refused after an earlier CONNECT was accepted: a socket that stayed
+            // `.connected` here could never be connected again.
+            if status == .connected { didDisconnect(reason: "io server disconnect") }
             abortPendingConnect()
+            // Settled first: a refused socket gets no `disconnect` from this close.
+            (manager as? SocketManager)?.closeIfNoSocketIsActive()
             handleClientEvent(.connectError, data: packet.data)
         }
     }
 
     /// Call when you wish to leave a namespace and disconnect this socket.
     open func leaveNamespace() {
+        if status == .connected { leftSessionInAttempt = (manager as? SocketManager)?.connectionAttempt }
         if let manager = manager as? SocketManager {
             // JS keeps its namespace cache across a client disconnect so connect()
             // can reuse the same instance. Explicit manager removal is a separate API.
@@ -1632,7 +1783,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     open func off(_ event: String) {
         DefaultSocketLogger.Logger.log("Removing handler for event: \(event)", type: logType)
 
-        handlers = handlers.filter({ $0.event != event })
+        removeHandlers(of: event)
     }
 
     /// Removes a handler with the specified UUID gotten from an `on` or `once`
@@ -1643,7 +1794,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     open func off(id: UUID) {
         DefaultSocketLogger.Logger.log("Removing handler with id: \(id)", type: logType)
 
-        handlers = handlers.filter({ $0.id != id })
+        guard let event = handlers.first(where: { $0.id == id })?.event else { return }
+        removeHandlers(of: event) { $0.id == id }
     }
 
     /// Adds a handler for an event.
@@ -1656,7 +1808,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         DefaultSocketLogger.Logger.log("Adding handler for event: \(event)", type: logType)
 
         let handler = SocketEventHandler(event: event, id: UUID(), callback: callback)
-        handlers.append(handler)
+        addHandler(handler)
 
         return handler.id
     }
@@ -1676,7 +1828,21 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// - returns: A unique id for the handler that can be used to remove it.
     @discardableResult
     open func on(clientEvent event: SocketClientEvent, callback: @escaping NormalCallback) -> UUID {
-        return on(event.rawValue, callback: callback)
+        return markAsClientEvent(on(event.rawValue, callback: callback))
+    }
+
+    /// `ping`, `reconnect` and the like are ordinary event names for a server.
+    /// A handler registered for the client event must not run for those.
+    private func markAsClientEvent(_ id: UUID) -> UUID {
+        handlerLock.lock()
+        defer { handlerLock.unlock() }
+        guard let index = handlerList.lastIndex(where: { $0.id == id }) else { return id }
+        handlerList[index].isClientEvent = true
+        let event = handlerList[index].event
+        if let position = handlersByEvent[event]?.lastIndex(where: { $0.id == id }) {
+            handlersByEvent[event]?[position].isClientEvent = true
+        }
+        return id
     }
 
     /// Adds a single-use handler for a client event.
@@ -1686,7 +1852,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     /// - returns: A unique id for the handler that can be used to remove it.
     @discardableResult
     open func once(clientEvent event: SocketClientEvent, callback: @escaping NormalCallback) -> UUID {
-        return once(event.rawValue, callback: callback)
+        return markAsClientEvent(once(event.rawValue, callback: callback))
     }
 
     /// Adds a single-use handler for an event.
@@ -1700,13 +1866,17 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
 
         let id = UUID()
 
+        // The same event dispatched from inside another handler runs this one
+        // while the outer dispatch still has it on its list.
+        var fired = false
         let handler = SocketEventHandler(event: event, id: id) {[weak self] data, ack in
-            guard let this = self else { return }
+            guard let this = self, !fired else { return }
+            fired = true
             this.off(id: id)
             callback(data, ack)
         }
 
-        handlers.append(handler)
+        addHandler(handler)
 
         return handler.id
     }
@@ -1813,11 +1983,25 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
     @available(*, unavailable, message: "Call the manager's reconnect method")
     open func reconnect() { }
 
-    /// Removes all handlers.
+    /// Removes all handlers added with `on` and `once`.
     ///
     /// Can be used after disconnecting to break any potential remaining retain cycles.
+    /// Catch-all listeners stay; `removeAllListeners()` removes those too.
     open func removeAllHandlers() {
-        handlers.removeAll(keepingCapacity: false)
+        handlerLock.lock()
+        handlerList.removeAll()
+        handlersByEvent.removeAll()
+        handlerLock.unlock()
+    }
+
+    /// Removes everything that was registered to observe this socket: the handlers
+    /// of `on`/`once`, the `onAny` handler and all incoming and outgoing
+    /// catch-all listeners.
+    open func removeAllListeners() {
+        removeAllHandlers()
+        anyHandler = nil
+        removeAllAnyListeners()
+        removeAllAnyOutgoingListeners()
     }
 
     /// Puts the socket back into the connecting state and reports the drop.
@@ -2134,7 +2318,7 @@ extension SocketIOClient {
         guard let manager = self.manager else { ack(SocketAckError.disconnected, []); return }
         let queue = manager.handleQueue
         performOnHandleQueue { [weak self] in
-            guard let self = self else { return }
+            guard let self = self else { return ack(SocketAckError.disconnected, []) }
             if cancellation?.isCancelled == true { ack(CancellationError(), []); return }
             do {
                 // A custom SocketData representation is evaluated exactly once.
@@ -2155,10 +2339,13 @@ extension SocketIOClient {
                 cancellation?.register(id)
                 let ackDroppingBuffered: (Error?, [Any]) -> Void = { [weak self] err, data in
                     if err != nil { self?.dropBufferedEmit(ack: id) }
+                    // The task was cancelled while this answer was waiting for
+                    // the queue; the cancellation came first.
+                    if err == nil, cancellation?.isCancelled == true { return ack(CancellationError(), []) }
                     ack(err, data)
                 }
                 self.ackHandlers.addTimedAck(id, on: queue, callback: ackDroppingBuffered, timeout: timeout)
-                self.emit(mapped, ack: id, binary: true, isAck: false)
+                self.emit(mapped, ack: id, normalized: true)
             } catch {
                 // Exactly one settlement for the user's ack, and the same
                 // `.error` client event every other emit path reports.

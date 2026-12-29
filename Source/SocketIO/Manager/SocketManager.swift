@@ -90,8 +90,25 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     }
     private var _engine: SocketEngineSpec?
 
+    /// The attempt the manager works on. Confined to `handleQueue`.
+    ///
+    /// The engine reports from its own queue, so a callback can still be on its
+    /// way when the app has disconnected and connected again. JS destroys the
+    /// listeners of the old engine (`Manager.cleanup()`); here every callback
+    /// carries the attempt it belongs to and is dropped when that one is over.
+    internal private(set) var connectionAttempt: UInt64 = 0
+
+    /// The attempt the engine is working on: follows `connectionAttempt` once
+    /// the engine has closed the previous connection.
+    private var engineAttempt: UInt64 {
+        get { crossQueueLock.lock(); defer { crossQueueLock.unlock() }; return _engineAttempt }
+        set { crossQueueLock.lock(); _engineAttempt = newValue; crossQueueLock.unlock() }
+    }
+    private var _engineAttempt: UInt64 = 0
+
     /// Guards the properties that engine-queue callbacks read while the app may
-    /// reconfigure the manager: `engine`, `handleQueue` and `bufferLimits`.
+    /// reconfigure the manager: `engine`, `handleQueue`, `bufferLimits` and
+    /// `engineAttempt`.
     /// Held only for the read or write itself (plus the handle-queue marker,
     /// which is plain libdispatch state), never across a call out.
     private let crossQueueLock = NSLock()
@@ -124,6 +141,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// called on.
     ///
     /// **This should be a serial queue! Concurrent queues are not supported and might cause crashes and races**.
+    ///
+    /// Change it only while the manager is disconnected: timers and callbacks that
+    /// are already scheduled still run on the previous queue.
     private let handleQueueKey = DispatchSpecificKey<UInt8>()
     public var handleQueue: DispatchQueue {
         get { crossQueueLock.lock(); defer { crossQueueLock.unlock() }; return _handleQueue }
@@ -155,17 +175,26 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     // JS manager listeners run in subscription order, not dictionary order.
     // Namespace construction alone does not subscribe when autoConnect is off.
     private var subscriptionOrder = [String]()
+    private var subscribed = Set<String>()
 
     func updateSubscriptionOrder(for socket: SocketIOClient, active: Bool) {
         if let current = nsps[socket.nsp], current !== socket { return }
-        subscriptionOrder.removeAll { $0 == socket.nsp }
-        if active { subscriptionOrder.append(socket.nsp) }
+        unsubscribe(socket.nsp)
+        if active {
+            subscribed.insert(socket.nsp)
+            subscriptionOrder.append(socket.nsp)
+        }
+    }
+
+    private func unsubscribe(_ nsp: String) {
+        guard subscribed.remove(nsp) != nil else { return }
+        subscriptionOrder.removeAll { $0 == nsp }
     }
 
     private var orderedSockets: [SocketIOClient] {
-        let subscribed = subscriptionOrder.compactMap { nsps[$0] }
-        let names = Set(subscriptionOrder)
-        return subscribed + nsps.values.filter { !names.contains($0.nsp) }
+        let inOrder = subscriptionOrder.compactMap { nsps[$0] }
+        guard inOrder.count < nsps.count else { return inOrder }
+        return inOrder + nsps.values.filter { !subscribed.contains($0.nsp) }
     }
 
     /// If `true`, this client will try and reconnect on any disconnects.
@@ -205,6 +234,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// Shared incoming packet and reconstruction limits. Set via `.parserOptions` before connecting.
     public private(set) var parserOptions = SocketParserOptions()
     private var parserFailed = false
+    /// Set when the client itself gave up on the running attempt. Packets that
+    /// are already on their way to `handleQueue` must not be delivered any more.
+    private var attemptFailed = false
 
     /// Pipeline-wide buffer/queue limits. Set via `.bufferLimits` before
     /// connecting; unlimited by default, which is the JavaScript behaviour.
@@ -224,6 +256,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     private var unparsedPackets = 0
     private var unparsedBytes = 0
     private var receiveBacklogOverflowed = false
+    private var receiveBacklogID: UInt64 = 0
     private let receiveBacklogLock = NSLock()
 
     /// Fires when a half-reconstructed binary packet outlives
@@ -286,9 +319,50 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         DefaultSocketLogger.Logger.log("Manager is being released", type: SocketManager.logType)
 
         engine?.disconnect(reason: "io client disconnect")
+
+        // Nothing can answer these sockets any more, so an acknowledgement that
+        // waits without a timeout would never end.
+        let sockets = Array(nsps.values)
+        guard !sockets.isEmpty else { return }
+        handleQueue.socketAsync { for socket in sockets { socket.managerWasReleased() } }
     }
 
     // MARK: Methods
+
+    /// Runs `work` on `handleQueue` unless the attempt that reported it is over.
+    private func performForCurrentAttempt(_ work: @escaping (SocketManager) -> Void) {
+        let attempt = engineAttempt
+        handleQueue.socketAsync {
+            guard attempt == self.connectionAttempt else { return }
+            work(self)
+        }
+    }
+
+    /// Starts the engine as a new attempt.
+    private func startAttempt() {
+        connectionAttempt &+= 1
+        let attempt = connectionAttempt
+        guard let native = engine as? SocketEngine else {
+            // A custom engine may report synchronously from `connect()`.
+            engineAttempt = attempt
+            engine?.connect()
+            return
+        }
+        // The built-in engine may still have to report the end of the previous
+        // connection, so it switches over itself, on its own queue.
+        native.prepareAttempt { [weak self] in self?.engineAttempt = attempt }
+        native.connect()
+        native.startPreparedAttempt()
+    }
+
+    /// `disconnect()` lets the engine report its close. When the app connects
+    /// again before that arrived, the report belongs to an attempt that is over,
+    /// so its sockets learn here that their session has ended.
+    private func settleRetiredSockets() {
+        for socket in orderedSockets where socket.status == .connected {
+            socket.didDisconnect(reason: "io client disconnect")
+        }
+    }
 
     private func addEngine() {
         DefaultSocketLogger.Logger.log("Adding engine", type: SocketManager.logType)
@@ -307,10 +381,15 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// Override if you wish to attach a custom `SocketEngineSpec`.
     open func connect() {
-        if status == .connected || (status == .connecting && currentReconnectAttempt == 0) {
+        // JS `open()` is a no-op while the manager is open or opening, also when
+        // it is a reconnect attempt that is in flight.
+        guard status != .connected && status != .connecting else {
             DefaultSocketLogger.Logger.log("Tried connecting an already active socket", type: SocketManager.logType)
             return
         }
+        settleRetiredSockets()
+        // A `.disconnect` listener may have connected already.
+        guard status != .connected && status != .connecting else { return }
 
         // A native parser failure retires the complete transport engine. Custom
         // SocketEngineSpec implementations retain control of their own lifecycle;
@@ -321,6 +400,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
         status = .connecting
         parserFailed = false
+        attemptFailed = false
         waitingPackets.removeAll()
         cancelBinaryReconstructionTimer()
         resetReceiveBacklog()
@@ -334,10 +414,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             emitAll(clientEvent: .connectError, data: ["Invalid buffer limits"])
             return
         }
-        engine?.connect()
-
         cancelConnectTimeout()
         connectAttemptTimedOut = false
+        startAttempt()
+
         if connectTimeout.isFinite {
             let timer = DispatchWorkItem { [weak self] in
                 self?.connectDidTimeOut()
@@ -411,25 +491,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let effective = effectiveConnectPayload(for: socket, explicitPayload: payload)
 
         if let effective = effective {
-            guard JSONSerialization.isValidJSONObject(effective) else {
-                let message = "connect payload serialization failed: invalid JSON object"
-                DefaultSocketLogger.Logger.error(
-                    "Failed to serialize CONNECT payload: invalid JSON object",
-                    type: SocketManager.logType
-                )
-                socket.failPendingConnect(message)
-                return
-            }
-
             do {
-                // Sorted for the same reason `SocketPacket` sorts: a Swift
-                // Dictionary has no insertion order, so a reproducible CONNECT
-                // frame is the only alternative to an arbitrary one.
-                let payloadData = try JSONSerialization.data(withJSONObject: effective,
-                                                             options: [.fragmentsAllowed, .sortedKeys])
-                if let jsonString = String(data: payloadData, encoding: .utf8) {
-                    payloadStr = jsonString
-                }
+                // The encoder of every other packet: dates and non-finite
+                // numbers follow `JSON.stringify` here too.
+                payloadStr = try SocketPacket.jsonString(from: effective, fragmentsAllowed: false)
             } catch {
                 DefaultSocketLogger.Logger.error(
                     "Failed to serialize CONNECT payload: \(error)",
@@ -491,9 +556,30 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         reconnecting = false
         currentReconnectAttempt = 0
 
+        // Without an attempt in flight (reconnect wait) no engine will report a
+        // close, but the sockets still wait for the next attempt.
+        let hasConnection = status == .connected || status == .connecting
         status = .disconnected
 
         engine?.disconnect(reason: "io client disconnect")
+        if !hasConnection { didDisconnect(reason: "io client disconnect") }
+    }
+
+    /// JS `Manager._destroy(socket)`: once no socket of this manager is `active`
+    /// any more, the manager closes (`_close()`), which also stops a running
+    /// reconnect loop.
+    internal func closeIfNoSocketIsActive() {
+        guard !nsps.values.contains(where: { $0.active }) else { return }
+
+        DefaultSocketLogger.Logger.log("No active socket left; closing the manager", type: SocketManager.logType)
+        disconnect()
+    }
+
+    /// Ends the running attempt after a local resource limit was exceeded.
+    /// What already waits for `handleQueue` is dropped with it.
+    internal func failAttempt() {
+        attemptFailed = true
+        engine?.disconnect(reason: "transport error")
     }
 
     /// Disconnects the given socket.
@@ -509,24 +595,17 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// Client namespace cleanup preserves the JS-compatible cache. The active flag
     /// distinguishes explicit client disconnect from a reconnectable namespace timeout.
     internal func disconnectSocket(_ socket: SocketIOClient, removeFromManager: Bool) {
-        if removeFromManager { subscriptionOrder.removeAll { $0 == socket.nsp } }
+        if removeFromManager { unsubscribe(socket.nsp) }
         if removeFromManager, nsps[socket.nsp] === socket {
             nsps.removeValue(forKey: socket.nsp)
         }
         pendingConnectPayloads.removeValue(forKey: socket.nsp)
-        engine?.send("1\(socket.nsp),", withData: [])
+        // JS leaves only a namespace it is connected to. A join that is still
+        // unanswered is left too, so the server does not keep that session.
+        if socket.mayHaveServerSession { engine?.send("1\(socket.nsp),", withData: []) }
 
         socket.didDisconnect(reason: "io client disconnect")
-
-        // JS `Manager._destroy(socket)`: once no socket of this manager is
-        // `active` any more, the manager closes (`_close()`), which also stops a
-        // running reconnect loop. Without this, a loop kept running after the
-        // last socket left (connection.ts "should stop reconnecting when force
-        // closed").
-        guard !nsps.values.contains(where: { $0.active }) else { return }
-
-        DefaultSocketLogger.Logger.log("No active socket left; closing the manager", type: SocketManager.logType)
-        disconnect()
+        closeIfNoSocketIsActive()
     }
 
     /// Disconnects the socket associated with `forNamespace`.
@@ -580,7 +659,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         }
 
         forAll {socket in
-            socket.emit([event] + emitData)
+            socket.emitThroughQueue([event] + emitData)
         }
     }
 
@@ -588,13 +667,11 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason that the engine closed.
     open func engineDidClose(reason: String) {
-        handleQueue.socketAsync {
-            self._engineDidClose(reason: reason)
-        }
+        performForCurrentAttempt { $0._engineDidClose(reason: reason) }
     }
 
     open func engineDidClose(reason: String, error: SocketTransportError) {
-        handleQueue.socketAsync { self._engineDidClose(reason: reason, error: error) }
+        performForCurrentAttempt { $0._engineDidClose(reason: reason, error: error) }
     }
 
     private func _engineDidClose(reason: String, error: SocketTransportError? = nil) {
@@ -641,13 +718,11 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason the engine errored.
     open func engineDidError(reason: String) {
-        handleQueue.socketAsync {
-            self._engineDidError(reason: reason)
-        }
+        performForCurrentAttempt { $0._engineDidError(reason: reason) }
     }
 
     open func engineDidError(reason: String, error: SocketTransportError) {
-        handleQueue.socketAsync { self._engineDidError(reason: reason, error: error) }
+        performForCurrentAttempt { $0._engineDidError(reason: reason, error: error) }
     }
 
     private func _engineDidError(reason: String, error: SocketTransportError? = nil) {
@@ -676,12 +751,13 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter reason: The reason the engine opened.
     open func engineDidOpen(reason: String) {
-        handleQueue.socketAsync {
-            self._engineDidOpen(reason: reason)
-        }
+        performForCurrentAttempt { $0._engineDidOpen(reason: reason) }
     }
 
     private func _engineDidOpen(reason: String) {
+        // JS `_close()` drops the engine's listeners: a handshake that completes
+        // after `disconnect()` must not open the manager again.
+        guard status != .disconnected else { return }
         cancelConnectTimeout()
 
         // A handshake that completes after the timer fired is ignored, the way
@@ -715,8 +791,8 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // driving it until an explicit `connect()`. Without this the client
         // re-CONNECTs a namespace the server already rejected, on every single
         // reconnect.
-        for socket in orderedSockets where socket.status == .connecting && socket.active {
-
+        // A namespace requested without `connect()` is joined as well.
+        for socket in orderedSockets where socket.shouldJoinOnOpen {
 
             // Resolve the auth payload, then call `writeConnectPacket` directly
             // (NOT `connectSocket`, which would re-enter `resolveConnectPayload`
@@ -731,9 +807,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
     /// Called when the engine receives a ping message.
     open func engineDidReceivePing() {
-        handleQueue.socketAsync {
-            self._engineDidReceivePing()
-        }
+        performForCurrentAttempt { $0._engineDidReceivePing() }
     }
 
     private func _engineDidReceivePing() {
@@ -742,9 +816,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
     /// Called when the engine receives a pong message.
     open func engineDidReceivePong() {
-        handleQueue.socketAsync {
-            self._engineDidReceivePong()
-        }
+        performForCurrentAttempt { $0._engineDidReceivePong() }
     }
 
     private func _engineDidReceivePong() {
@@ -753,9 +825,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
     /// Called when the sends a pong to the server.
     open func engineDidSendPong() {
-        handleQueue.socketAsync {
-            self._engineDidSendPong()
-        }
+        performForCurrentAttempt { $0._engineDidSendPong() }
     }
 
     private func _engineDidSendPong() {
@@ -772,9 +842,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     ///
     /// - parameter headers: The http headers.
     open func engineDidWebsocketUpgrade(headers: [String: String]) {
-        handleQueue.socketAsync {
-            self._engineDidWebsocketUpgrade(headers: headers)
-        }
+        performForCurrentAttempt { $0._engineDidWebsocketUpgrade(headers: headers) }
     }
      private func _engineDidWebsocketUpgrade(headers: [String: String]) {
         emitAll(clientEvent: .websocketUpgrade, data: [headers])
@@ -787,15 +855,17 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let size = msg.utf8.count
         guard let permit = reserveReceivePermit(bytes: size) else { return }
 
+        let attempt = engineAttempt
         handleQueue.socketAsync {
             defer { self.releaseReceivePermit(permit, bytes: size) }
+            guard attempt == self.connectionAttempt else { return }
 
             self._parseEngineMessage(msg)
         }
     }
 
     private func _parseEngineMessage(_ msg: String) {
-        guard !parserFailed, status != .disconnected else { return }
+        guard !parserFailed, !attemptFailed, status != .disconnected else { return }
         guard waitingPackets.isEmpty else {
             engineDidReceiveUndecodableData("Text received before binary reconstruction completed")
             return
@@ -824,15 +894,17 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         let size = data.count
         guard let permit = reserveReceivePermit(bytes: size) else { return }
 
+        let attempt = engineAttempt
         handleQueue.socketAsync {
             defer { self.releaseReceivePermit(permit, bytes: size) }
+            guard attempt == self.connectionAttempt else { return }
 
             self._parseEngineBinaryData(data)
         }
     }
 
     private func _parseEngineBinaryData(_ data: Data) {
-        guard !parserFailed, status != .disconnected else { return }
+        guard !parserFailed, !attemptFailed, status != .disconnected else { return }
         guard let packet = parseBinaryData(data) else {
             // `parseBinaryData` returns nil both while a multi-attachment packet
             // is still incomplete (benign: more chunks are on the way) and when
@@ -891,24 +963,27 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
 
         unparsedPackets = packets
         unparsedBytes = total
+        let backlog = receiveBacklogID
         receiveBacklogLock.unlock()
 
-        return .counted
+        return .counted(backlog: backlog)
     }
 
     /// Whether a dispatched packet was counted against the receive backlog.
     /// Releasing by the permit, not by the current limits, keeps the counters
     /// right when `bufferLimits` changes while packets are in flight.
-    private enum ReceivePermit { case counted, uncounted }
+    /// A permit of an earlier connection must not release quota of this one.
+    private enum ReceivePermit { case counted(backlog: UInt64), uncounted }
 
     /// Releases the permit after parsing has finished, not after the dispatch.
     private func releaseReceivePermit(_ permit: ReceivePermit, bytes: Int) {
-        guard permit == .counted else { return }
+        guard case .counted(let backlog) = permit else { return }
 
         receiveBacklogLock.lock()
+        defer { receiveBacklogLock.unlock() }
+        guard backlog == receiveBacklogID else { return }
         unparsedPackets = max(0, unparsedPackets - 1)
         unparsedBytes = max(0, unparsedBytes - bytes)
-        receiveBacklogLock.unlock()
     }
 
     private func resetReceiveBacklog() {
@@ -916,6 +991,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         unparsedPackets = 0
         unparsedBytes = 0
         receiveBacklogOverflowed = false
+        receiveBacklogID &+= 1
         receiveBacklogLock.unlock()
     }
 
@@ -1114,10 +1190,35 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         return min(interval, maximum)
     }
 
+    /// Puts an option that the new configuration no longer contains back to its
+    /// default. Values set directly on the manager are left alone, as is the
+    /// process-wide logger and the queue the app is running on.
+    private func resetOption(_ option: SocketIOClientOption) {
+        switch option {
+        case .parserOptions: parserOptions = SocketParserOptions()
+        case .bufferLimits: bufferLimits = .unlimited
+        case .ackTimeout: ackTimeout = nil
+        case .retries: retries = 0
+        case .forceNew: forceNew = false
+        case .autoConnect: autoConnect = false
+        case .reconnects: reconnects = true
+        case .reconnectAttempts: reconnectAttempts = -1
+        case .reconnectWait: reconnectWait = 1
+        case .reconnectWaitMax: reconnectWaitMax = 5
+        case .randomizationFactor: randomizationFactor = 0.5
+        case .connectTimeout: connectTimeout = 20
+        default: break
+        }
+    }
+
     /// Sets manager specific configs.
+    ///
+    /// The configuration replaces the previous one: an option that it no longer
+    /// contains returns to its default.
     ///
     /// parameter config: The configs that should be set.
     open func setConfigs(_ config: SocketIOClientConfiguration) {
+        for option in _config where !config.contains(option) { resetOption(option) }
         for option in config {
             switch option {
             case let .parserOptions(options):

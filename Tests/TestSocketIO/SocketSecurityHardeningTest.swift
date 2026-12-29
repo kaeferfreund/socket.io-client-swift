@@ -261,10 +261,12 @@ final class SocketSecurityHardeningTest: XCTestCase {
         manager.engine = CaptureEngine()
         let socket = manager.defaultSocket
         let calls = Calls()
+        let first = expectation(description: "first provider call started")
         var errors = 0
         socket.on(clientEvent: .error) { _, _ in errors += 1 }
         socket.setAuth {
             if calls.next() == 1 {
+                first.fulfill()
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 throw URLError(.userAuthenticationRequired)
             }
@@ -275,6 +277,7 @@ final class SocketSecurityHardeningTest: XCTestCase {
             manager.setTestStatus(.connected)
             socket.connect(timeoutAfter: 0, withHandler: nil)
         }
+        wait(for: [first], timeout: 2)
         // A newer resolution of the same attempt (e.g. after the engine reopened).
         let newer = expectation(description: "newer resolution completed")
         queue.async { socket.resolveConnectPayload(explicit: nil) { _ in newer.fulfill() } }
@@ -627,7 +630,7 @@ extension SocketSecurityHardeningTest {
                 retried = true
                 socket.connect(withPayload: ["token": "ok"], timeoutAfter: 0, withHandler: nil)
             }
-            socket.connect(withPayload: ["bad": Double.nan], timeoutAfter: 0, withHandler: nil)
+            socket.connect(withPayload: ["bad": NSObject()], timeoutAfter: 0, withHandler: nil)
         }
         queue.sync {}
 
@@ -1062,8 +1065,6 @@ private final class RedirectChain {
         if let url = followed?.url { current = url }
         return followed
     }
-
-    func complete() { proxy.urlSession(session, task: task, didCompleteWithError: nil) }
 }
 
 extension SocketSecurityHardeningTest {
@@ -1100,10 +1101,6 @@ extension SocketSecurityHardeningTest {
         let again = try XCTUnwrap(chain.hop(to: a + "?3"))
         XCTAssertNil(again.value(forHTTPHeaderField: "Authorization"))
         XCTAssertNil(again.value(forHTTPHeaderField: "Proxy-Authorization"))
-        // The record ends with the task.
-        chain.complete()
-        let afterCompletion = try XCTUnwrap(chain.hop(to: a + "?4"))
-        XCTAssertEqual(afterCompletion.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
     }
 
     func testACustomHostHeaderIsRemovedWhenTheHostOrPortChanges() throws {

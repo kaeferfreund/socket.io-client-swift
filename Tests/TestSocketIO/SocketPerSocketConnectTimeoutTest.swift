@@ -82,13 +82,13 @@ final class SocketPerSocketConnectTimeoutTest: XCTestCase {
             XCTAssertEqual(error as? SocketAckError, .disconnected)
             events.append("ack")
         }, timeout: 10)
-        socket.timeout(after: 10).emit("buffered", ack: { _, _ in
-            XCTFail("an unsent packet must keep its acknowledgement")
-        })
+        var bufferedAcks = 0
+        socket.timeout(after: 10).emit("buffered", ack: { _, _ in bufferedAcks += 1 })
 
         letTimerDeadlinePass()
 
         XCTAssertEqual(events, ["disconnect", "ack", "timeout"])
+        XCTAssertEqual(bufferedAcks, 0, "an unsent packet must keep its acknowledgement")
         XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [0])
         XCTAssertEqual(socket.testRetainedBuffers.sendPackets, 1)
     }

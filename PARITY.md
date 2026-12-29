@@ -117,6 +117,8 @@ changelog). Where this client still differs on purpose:
   other credentials waits for that answer, at most for `connectTimeout`, and for a
   short pause after the DISCONNECT. JS writes it at once, which can end the connection
   or join with the earlier credentials.
+- `SocketManager.disconnect()` leaves every namespace. A later `connect()` on one socket
+  joins only that namespace; JS joins all that were active.
 - Events of a session the app has left are dropped. JS buffers them for the
   session joined next on the same connection.
 - A graceful close gives up after 30 seconds without any progress, or later while a

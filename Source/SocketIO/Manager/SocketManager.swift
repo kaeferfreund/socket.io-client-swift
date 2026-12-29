@@ -122,18 +122,23 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// ended. It cannot tell the attempts apart, so they are recognized by their
     /// reason. The built-in engine reports them under their own attempt.
     private var owedCloses = 0
-    /// Set while the manager closes because no socket needs it any more.
-    private var closesUnused = false
+    /// The socket whose end leaves the manager without an active one, while the
+    /// manager closes for that reason.
+    private weak var lastActiveSocket: SocketIOClient?
 
     /// A CONNECT the server has not answered yet.
     private struct PendingJoin {
         /// `nil` while the server still has to end a session nobody wanted.
         let packet: String?
-        /// The app has left again, so the answer opens a session nobody wants.
+        /// The app has left again, or joined with another request, so the answer
+        /// opens a session nobody wants.
         var abandoned = false
-        /// The CONNECT to write once the answer is there.
+        /// What the app has asked for since: written after an unwanted answer, or
+        /// when there is none in time.
         var next: String?
-        var retry: DispatchWorkItem?
+        /// The answer is overdue, so the next CONNECT does not wait for it.
+        var overdue = false
+        var deadline: DispatchWorkItem?
     }
     /// By namespace, for the current connection.
     private var pendingJoins = [String: PendingJoin]()
@@ -555,40 +560,45 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// to. JS writes at once; the session of the first CONNECT, with its old
     /// credentials, then receives what was meant for the second.
     private func join(_ nsp: String, with packet: String) {
-        guard var pending = pendingJoins[nsp] else {
-            pendingJoins[nsp] = PendingJoin(packet: packet)
-            engine?.send(packet, withData: [])
+        if var pending = pendingJoins[nsp], !pending.overdue {
+            // The same request again can use the answer that is on its way.
+            pending.abandoned = pending.packet != packet
+            pending.next = packet
+            pendingJoins[nsp] = pending
             return
         }
-        // The same request again can simply use the answer that is on its way.
-        pending.abandoned = pending.packet != packet
-        pending.next = pending.abandoned ? packet : nil
-        pending.retry?.cancel()
-        // A server that never answers the first one may still answer another.
-        let retry = DispatchWorkItem { [weak self] in
-            guard let self = self, self.pendingJoins.removeValue(forKey: nsp) != nil else { return }
-            self.join(nsp, with: packet)
+        awaitAnswer(PendingJoin(packet: packet), for: nsp)
+        engine?.send(packet, withData: [])
+    }
+
+    /// A server that never answers one CONNECT may still answer another. The time
+    /// runs from the CONNECT itself: an app that keeps trying must not extend it.
+    private func awaitAnswer(_ join: PendingJoin, for nsp: String) {
+        var join = join
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self = self, let pending = self.pendingJoins[nsp] else { return }
+            self.pendingJoins[nsp]?.overdue = true
+            if let next = pending.next { self.join(nsp, with: next) }
         }
-        pending.retry = retry
-        pendingJoins[nsp] = pending
+        join.deadline = deadline
+        pendingJoins.updateValue(join, forKey: nsp)?.deadline?.cancel()
         let wait = connectTimeout.isFinite && connectTimeout > 0 ? connectTimeout : 20
-        handleQueue.socketAsyncAfter(deadline: .now() + wait, execute: retry)
+        handleQueue.socketAsyncAfter(deadline: .now() + wait, execute: deadline)
     }
 
     private func leavePendingJoin(of nsp: String) {
         pendingJoins[nsp]?.abandoned = true
         pendingJoins[nsp]?.next = nil
-        pendingJoins[nsp]?.retry?.cancel()
     }
 
     /// The server has answered the CONNECT for `nsp`.
     internal func joinWasAnswered(for nsp: String) {
         leftSessions.remove(nsp)
-        pendingJoins.removeValue(forKey: nsp)?.retry?.cancel()
+        pendingJoins.removeValue(forKey: nsp)?.deadline?.cancel()
     }
 
     private func forgetPendingJoins() {
-        for pending in pendingJoins.values { pending.retry?.cancel() }
+        for pending in pendingJoins.values { pending.deadline?.cancel() }
         pendingJoins.removeAll()
         leftSessions.removeAll()
     }
@@ -596,7 +606,8 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// Hands a packet to its socket, unless it belongs to a join the app has left.
     private func deliver(_ packet: SocketPacket) {
         guard let pending = pendingJoins[packet.nsp], pending.abandoned else {
-            if leftSessions.contains(packet.nsp), packet.type != .connect, packet.type != .error { return }
+            if packet.type == .connect || packet.type == .error { joinWasAnswered(for: packet.nsp) }
+            else if leftSessions.contains(packet.nsp) { return }
             nsps[packet.nsp]?.handlePacket(packet)
             return
         }
@@ -616,13 +627,13 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// connection, so the next one follows after a short pause.
     private func endUnwantedSession(of nsp: String, thenJoinWith next: String?) {
         leftSessions.insert(nsp)
-        pendingJoins[nsp] = PendingJoin(packet: nil, abandoned: true, next: next)
+        awaitAnswer(PendingJoin(packet: nil, abandoned: true, next: next), for: nsp)
         let attempt = connectionAttempt
         engine?.send("1\(nsp),", withData: []) { [weak self, handleQueue] in
             handleQueue.socketAsyncAfter(deadline: .now() + SocketManager.pauseBeforeRejoin) {
                 guard let self = self, self.connectionAttempt == attempt,
                       let pending = self.pendingJoins[nsp], pending.packet == nil else { return }
-                pending.retry?.cancel()
+                pending.deadline?.cancel()
                 self.pendingJoins.removeValue(forKey: nsp)
                 if let next = pending.next { self.join(nsp, with: next) }
             }
@@ -663,7 +674,8 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             // JS `Manager.onclose` only reaches sockets that subscribed to the
             // manager, i.e. that called `connect()`. A socket that never did has
             // nothing to be disconnected from.
-            guard socket.status != .notConnected else { return }
+            // The one the server has just ended or refused is told its own reason.
+            guard socket.status != .notConnected, socket !== lastActiveSocket else { return }
 
             socket.didDisconnect(reason: reason)
         }
@@ -686,21 +698,20 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         if hasConnection, let engine = engine, type(of: engine) != SocketEngine.self { owedCloses += 1 }
         engine?.disconnect(reason: "io client disconnect")
         // Like JS, not when the engine reports its close: the app may connect
-        // again before that. A namespace the server has just ended or refused is
-        // told its own reason instead.
-        if !closesUnused { didDisconnect(reason: "io client disconnect") }
+        // again before that.
+        didDisconnect(reason: "io client disconnect")
     }
 
     /// JS `Manager._destroy(socket)`: once no socket of this manager is `active`
     /// any more, the manager closes (`_close()`), which also stops a running
     /// reconnect loop.
-    internal func closeIfNoSocketIsActive() {
+    internal func closeIfNoSocketIsActive(after socket: SocketIOClient) {
         guard !nsps.values.contains(where: { $0.active }) else { return }
 
         DefaultSocketLogger.Logger.log("No active socket left; closing the manager", type: SocketManager.logType)
-        closesUnused = true
+        lastActiveSocket = socket
+        defer { lastActiveSocket = nil }
         disconnect()
-        closesUnused = false
     }
 
     /// Ends the running attempt after a local resource limit was exceeded.
@@ -739,7 +750,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         socket.didDisconnect(reason: "io client disconnect")
         // Nothing can reach a socket the manager does not know.
         if removeFromManager { socket.settleWaitingCallers() }
-        closeIfNoSocketIsActive()
+        closeIfNoSocketIsActive(after: socket)
     }
 
     /// Disconnects the socket associated with `forNamespace`.
@@ -1230,7 +1241,10 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     @discardableResult
     open func removeSocket(_ socket: SocketIOClient) -> SocketIOClient? {
         pendingConnectPayloads.removeValue(forKey: socket.nsp)
-        return nsps.removeValue(forKey: socket.nsp)
+        let removed = nsps.removeValue(forKey: socket.nsp)
+        // Nothing can reach a socket the manager does not know.
+        removed?.settleWaitingCallers()
+        return removed
     }
 
     private func consumePendingConnectPayload(for socket: SocketIOClient) -> [String: Any]? {

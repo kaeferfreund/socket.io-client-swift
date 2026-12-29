@@ -1777,7 +1777,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // `onserverdisconnect` ("io server disconnect").
             // `destroy()` also closes a manager without active sockets.
             active = false
-            (manager as? SocketManager)?.closeIfNoSocketIsActive()
+            (manager as? SocketManager)?.closeIfNoSocketIsActive(after: self)
             didDisconnect(reason: "io server disconnect")
         case .error:
             (manager as? SocketManager)?.joinWasAnswered(for: nsp)
@@ -1793,7 +1793,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             // already have asked for a new session, which must not be aborted.
             if status == .connected { didDisconnect(reason: "io server disconnect") } else { abortPendingConnect() }
             // Settled first: a refused socket gets no `disconnect` from this close.
-            (manager as? SocketManager)?.closeIfNoSocketIsActive()
+            (manager as? SocketManager)?.closeIfNoSocketIsActive(after: self)
             handleClientEvent(.connectError, data: packet.data)
         }
     }

@@ -429,6 +429,79 @@ final class SocketReentrancyTest: XCTestCase {
         }
     }
 
+    /// An app that keeps trying must not push the second CONNECT back for good.
+    func testRepeatedConnectsDoNotExtendTheWaitForAnAnswer() {
+        for leaves in [false, true] {
+            let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .connectTimeout(0.3)])
+            let engine = MockEngine()
+            manager.engine = engine
+            let slow = manager.socket(forNamespace: "/slow")
+            queue.sync {
+                manager.setTestStatus(.connected)
+                manager.defaultSocket.connect()
+            }
+            for _ in 0..<20 {
+                queue.sync {
+                    if leaves { slow.disconnect() }
+                    slow.connect()
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            let written = queue.sync { engine.sentPackets.filter { $0.0 == "0/slow," }.count }
+            XCTAssertGreaterThanOrEqual(written, 3, "leaves: \(leaves)")
+            XCTAssertLessThanOrEqual(written, 5, "leaves: \(leaves)")
+        }
+    }
+
+    /// Without a new request nothing is written again, but the next one is not held.
+    func testAnOverdueAnswerDoesNotHoldTheNextConnect() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .connectTimeout(0.05)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        func written() -> Int { engine.sentPackets.filter { $0.0 == "0/slow," }.count }
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.connect()
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        queue.sync {
+            XCTAssertEqual(written(), 1)
+            slow.connect()
+            XCTAssertEqual(written(), 2)
+        }
+        // An answer without a session ID ends the attempt as well.
+        manager.parseEngineMessage("0/slow,")
+        queue.sync {
+            slow.connect()
+            XCTAssertEqual(written(), 3)
+        }
+    }
+
+    /// B joined without `connect()`. A is refused and connects again at once.
+    func testAnInactiveNamespaceIsToldWhenTheManagerClosesForAnother() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        manager.engine = MockEngine()
+        let refused = manager.defaultSocket, joined = manager.socket(forNamespace: "/b")
+        var reasons = [String]()
+        queue.sync {
+            manager.setTestStatus(.connected)
+            joined.joinNamespace()
+            refused.on(clientEvent: .connectError) { [unowned refused] _, _ in refused.connect() }
+            joined.on(clientEvent: .disconnect) { data, _ in reasons.append(data.first as? String ?? "") }
+            refused.connect()
+        }
+        manager.parseEngineMessage(#"0/b,{"sid":"b"}"#)
+        queue.sync { XCTAssertEqual(joined.status, .connected) }
+        manager.parseEngineMessage(#"4{"message":"no"}"#)
+        queue.sync {
+            XCTAssertEqual(joined.status, .disconnected)
+            XCTAssertEqual(reasons, ["io client disconnect"])
+            XCTAssertEqual(refused.status, .connecting)
+        }
+    }
+
     /// Events of an unwanted session may still arrive after the app joined again.
     func testEventsOfAnAbandonedJoinDoNotReachTheNextSession() {
         let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
@@ -726,19 +799,21 @@ extension SocketReentrancyTest {
     }
 
     func testARemovedNamespaceSettlesItsCallers() {
-        var manager: SocketManager? = SocketManager(socketURL: url, config: [.handleQueue(queue)])
-        let socket = manager!.defaultSocket
-        var replies = [String]()
-        queue.sync {
-            socket.emitWithAck("legacy").timingOut(after: 0) { _ in replies.append("legacy") }
-            socket.timeout(after: .infinity).emit("modern") { _,_ in replies.append("modern") }
-            manager?.disconnectSocket(socket)
-            manager = nil
-        }
-        queue.sync {
-            XCTAssertNil(socket.manager)
-            XCTAssertEqual(replies.count, 2)
-            XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [])
+        for disconnects in [true, false] {
+            var manager: SocketManager? = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+            let socket = manager!.defaultSocket
+            var replies = [String]()
+            queue.sync {
+                socket.emitWithAck("legacy").timingOut(after: 0) { _ in replies.append("legacy") }
+                socket.timeout(after: .infinity).emit("modern") { _, _ in replies.append("modern") }
+                if disconnects { manager?.disconnectSocket(socket) } else { manager?.removeSocket(socket) }
+                manager = nil
+            }
+            queue.sync {
+                XCTAssertNil(socket.manager)
+                XCTAssertEqual(replies.count, 2, "disconnects: \(disconnects)")
+                XCTAssertEqual(socket.ackHandlers.pendingTimedAckIDs, [])
+            }
         }
     }
 

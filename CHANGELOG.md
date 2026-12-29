@@ -18,7 +18,7 @@ No public declaration was removed or changed. The behavior changes below follow 
 - `disconnect()` while the manager waits for its next reconnect attempt now reaches the sockets.
 - `SocketManager.connect()` does nothing while an attempt, including a reconnect attempt, is already in flight, as in JavaScript.
 - Leaving a namespace whose CONNECT the server has not answered no longer ends the whole connection. The server treats a DISCONNECT for such a namespace as a protocol violation, so it is sent once the answer arrives. Joining again before that waits for the answer too: a second CONNECT would end the connection, or its events would reach the session of the earlier credentials.
-- `SocketManager.disconnect()` ends the sessions of its sockets before it returns, as in JavaScript, so a `connect()` in the same turn connects again.
+- `SocketManager.disconnect()` ends the sessions of its sockets before it returns, as in JavaScript, so a `connect()` in the same turn connects again. Their `.disconnect` listeners run inside the call; make it on `handleQueue`, as documented.
 - The manager closes when the server has disconnected or refused its last active namespace, as in JavaScript.
 - A second CONNECT with a new session ID starts that session, and a CONNECT_ERROR for a connected namespace ends it. Before, the socket kept an old session or stayed `.connected` for good.
 - Events of a session the app has left are no longer buffered for the session it joins next on the same connection.

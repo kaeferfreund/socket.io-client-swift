@@ -43,6 +43,8 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
     private var batches = SocketKeyedQueue<Batch>()
     private var pendingBytes = 0
     private var pendingMessages = 0
+    /// Empty batches in `batches` that only wait for their turn to ping.
+    private var pendingRoundTrips = 0
     private var sendToken: UInt64?
     private var receiveToken: UInt64?
     private var lastToken: UInt64 = 0
@@ -125,7 +127,7 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
             }
             bytes += message.byteCount
         }
-        guard batches.count < maximumPendingBatches,
+        guard batches.count - pendingRoundTrips < maximumPendingBatches,
               bytes <= maximumPendingBytes - pendingBytes else {
             completion(.failure(EngineWebSocketError.queueLimitExceeded))
             return
@@ -140,14 +142,18 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
         enqueue(Batch(messages: [message], bytes: message.byteCount, completion: completion))
     }
 
-    /// An empty batch keeps the ping behind every message queued before it.
+    /// An empty batch keeps the ping behind every message queued before it. It is
+    /// not the app's, so the limits of the queue do not apply to it.
     /// Without an answer nothing runs: the connection is ending, or the other
     /// side ignores pings, and callers must have a time limit of their own.
     internal func roundTrip(_ answered: @escaping () -> Void) {
         assertQueue()
         let attempt = generation
         let queue = self.queue
-        sendBatch([]) { [weak self] result in
+        guard state == .open else { return }
+        pendingRoundTrips += 1
+        enqueue(Batch(messages: [], bytes: 0) { [weak self] result in
+            self?.pendingRoundTrips -= 1
             guard case .success = result else { return }
             self?.connection?.ping { [weak self] error in
                 queue.socketAsync { [weak self] in
@@ -155,7 +161,7 @@ internal final class URLSessionWebSocketTransport: EngineWebSocketTransport {
                     answered()
                 }
             }
-        }
+        })
     }
 
     private func enqueue(_ batch: Batch) {

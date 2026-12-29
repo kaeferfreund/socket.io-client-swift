@@ -172,6 +172,37 @@ final class URLSessionWebSocketTransportTest: XCTestCase {
         h.drain()
     }
 
+    func testARoundTripNeitherUsesNorNeedsTheCapacityOfTheQueue() {
+        let h = Harness(batches: 1)
+        let c = h.open()
+        var results = [Bool]()
+        func send() {
+            h.transport.sendBatch([.text("event")]) { result in
+                if case .success = result { results.append(true) } else { results.append(false) }
+            }
+        }
+        h.run {
+            send()
+            h.transport.roundTrip {}
+        }
+        h.sendFinished(c)
+        h.run {
+            XCTAssertEqual(c.pings.count, 1, "the queue was full")
+            send()
+            h.transport.roundTrip {}
+            send()
+            XCTAssertEqual(results, [true, false])
+        }
+        h.sendFinished(c)
+        h.run {
+            // The message ahead has left, the round trip has as well.
+            send()
+            XCTAssertEqual(results, [true, false, true])
+        }
+        h.sendFinished(c)
+        h.run { XCTAssertEqual(results, [true, false, true, true]) }
+    }
+
     func testFailureMidBatchFailsAllBatchesExactlyOnceAndDoesNotReplay() {
         let h = Harness()
         let c = h.open()

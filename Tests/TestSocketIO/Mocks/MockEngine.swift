@@ -77,9 +77,10 @@ final class MockEngine: NSObject, SocketEngineSpec {
     var holdsCompletions = false
     private var heldCompletions = [() -> Void]()
 
-    func finishWrites() {
-        let finished = heldCompletions
-        heldCompletions.removeAll()
+    /// Finishes the oldest `count` writes.
+    func finishWrites(_ count: Int = .max) {
+        let finished = heldCompletions.prefix(count)
+        heldCompletions.removeFirst(finished.count)
         finished.forEach { $0() }
     }
 }

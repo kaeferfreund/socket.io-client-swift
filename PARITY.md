@@ -116,9 +116,14 @@ changelog). Where this client still differs on purpose:
   ended once the answer arrives. JS leaves it open on the server. A new CONNECT with
   other credentials waits for that answer, at most for `connectTimeout`. JS writes it
   at once, which can end the connection or join with the earlier credentials.
+- After that time an answer may belong to either CONNECT. The client uses none of them
+  and opens a new connection for all namespaces, on which it sends only the latest
+  CONNECT. JS uses the first answer. Set a longer `connectTimeout` for a server that
+  needs more time to authenticate.
 - A CONNECT waits until the server has read the DISCONNECT of the same namespace: over
   WebSocket for the pong to a ping, over polling for the next request. With a custom
-  engine it waits for the write only. JS sends both at once; the server then often closes
+  engine it waits for the write only. Without a pong it follows after `connectTimeout`
+  (20 seconds without one). JS sends both at once; the server then often closes
   the connection for all namespaces.
 - `SocketManager.disconnect()` leaves every namespace. A later `connect()` on one socket
   joins only that namespace; JS joins all that were active.

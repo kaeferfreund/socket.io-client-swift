@@ -26,6 +26,16 @@ private final class SynchronousEngine: SocketEngine {
     override func disconnect(reason: String) {}
 }
 
+/// Leaves every write unfinished.
+private final class HoldingEngine: SocketEngine {
+    var written = [(String, (() -> ())?)]()
+    var onWrite: ((String) -> Void)?
+    override func write(_ msg: String, withType type: SocketEnginePacketType, withData data: [Data], completion: (() -> ())? = nil) {
+        written.append((msg, completion))
+        onWrite?(msg)
+    }
+}
+
 /// Attaches its own engine and never calls `super.connect()`.
 private final class OwnEngineManager: SocketManager {
     override func connect() {
@@ -609,6 +619,171 @@ final class SocketReentrancyTest: XCTestCase {
         wait(for: [written], timeout: 5)
     }
 
+    /// A pong may come so late that the app has joined and left once more.
+    func testAConfirmationOfAnEarlierLeaveDoesNotReleaseTheNextJoin() {
+        let (manager, engine, slow) = makeOverdueNamespace()
+        func connects() -> Int { engine.sentPackets.filter { $0.0.hasPrefix("0/slow,") }.count }
+        func afterDeadline(_ check: @escaping () -> Void) {
+            let done = expectation(description: "deadline")
+            queue.socketAsyncAfter(deadline: .now() + 0.06) { check(); done.fulfill() }
+            wait(for: [done], timeout: 5)
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        queue.sync {
+            engine.holdsCompletions = true
+            slow.disconnect()
+            slow.connect()
+            XCTAssertEqual(connects(), 1)
+        }
+        afterDeadline { XCTAssertEqual(connects(), 2) }
+        manager.parseEngineMessage(#"0/slow,{"sid":"two"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            slow.disconnect()
+            slow.connect()
+            engine.finishWrites(1)
+        }
+        queue.sync { XCTAssertEqual(connects(), 2, "released by the first leave") }
+        queue.sync { engine.finishWrites() }
+        queue.sync { XCTAssertEqual(connects(), 3) }
+    }
+
+    /// A running request or upgrade keeps the DISCONNECT back. A CONNECT that a
+    /// deadline adds meanwhile would travel with it.
+    func testTheDeadlineOfALeaveStartsOnceTheDisconnectIsWritten() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .connectTimeout(0.05)])
+        let engine = HoldingEngine(client: manager, url: url, options: nil)
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.connect()
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        let waited = expectation(description: "longer than the deadline"), joined = expectation(description: "CONNECT")
+        queue.sync {
+            engine.written.removeAll()
+            slow.disconnect()
+            slow.connect()
+            queue.socketAsyncAfter(deadline: .now() + 0.2) {
+                XCTAssertEqual(engine.written.map { $0.0 }, ["1/slow,"])
+                engine.onWrite = { if $0 == "0/slow," { joined.fulfill() } }
+                engine.written[0].1?()
+                waited.fulfill()
+            }
+        }
+        wait(for: [waited, joined], timeout: 5)
+    }
+
+    func testAFailedAuthProviderWithdrawsTheWaitingConnect() {
+        struct Refused: Error {}
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        let failed = expectation(description: "provider failed")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.connect()
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        queue.sync {
+            engine.holdsCompletions = true
+            engine.sentPackets.removeAll()
+            slow.disconnect()
+            slow.connect()
+            slow.on(clientEvent: .error) { _, _ in failed.fulfill() }
+            slow.setAuth { () async throws -> [String: Any]? in throw Refused() }
+            slow.connect()
+        }
+        wait(for: [failed], timeout: 5)
+        queue.sync { engine.finishWrites() }
+        queue.sync {
+            XCTAssertEqual(slow.status, .notConnected)
+            XCTAssertEqual(engine.sentPackets.map { $0.0 }, ["1/slow,"])
+        }
+    }
+
+    /// Two CONNECTs with different credentials are unanswered after the deadline.
+    /// Neither an acceptance nor a refusal tells which one it is for.
+    func testALateAnswerThatMayBeForOtherCredentialsIsNotUsed() {
+        for answer in [#"0/slow,{"sid":"old"}"#, #"4/slow,{"message":"expired"}"#] {
+            let (manager, engine, slow) = makeOverdueNamespace()
+            var events = [String]()
+            queue.sync {
+                slow.on(clientEvent: .connect) { _, _ in events.append("connect") }
+                slow.on(clientEvent: .connectError) { _, _ in events.append("connectError") }
+                slow.on("welcome") { _, _ in events.append("welcome") }
+                slow.connect(withPayload: ["token": "new"])
+                slow.emit("private")
+                XCTAssertEqual(engine.sentPackets.filter { $0.0.hasPrefix("0/slow,") }.count, 2)
+            }
+            manager.parseEngineMessage(#"2/slow,["welcome"]"#)
+            manager.parseEngineMessage(answer)
+            manager.parseEngineMessage(#"0/slow,{"sid":"new"}"#)
+            queue.sync {}
+            queue.sync {
+                XCTAssertEqual(events, [], answer)
+                XCTAssertEqual(engine.disconnectReasons, ["transport error"], answer)
+                XCTAssertFalse(engine.sentPackets.contains { $0.0.contains("private") }, answer)
+            }
+        }
+    }
+
+    func testALateAnswerKeepsTheConnectionWhenItCannotBeWrong() {
+        // The same request again: either answer is right.
+        var (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync { slow.connect(withPayload: ["token": "old"]) }
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, [])
+        }
+        // Its second answer must not become the session of the next user.
+        queue.sync {
+            slow.disconnect()
+            slow.connect(withPayload: ["token": "new"])
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"two"}"#)
+        queue.sync {
+            XCTAssertNotEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, ["transport error"])
+        }
+
+        // Nobody waits for the namespace any more.
+        (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync {
+            slow.connect(withPayload: ["token": "new"])
+            slow.disconnect()
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        queue.sync {
+            XCTAssertNotEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, [])
+        }
+    }
+
+    /// The CONNECT with the token "old" has waited longer than `connectTimeout`.
+    private func makeOverdueNamespace() -> (SocketManager, MockEngine, SocketIOClient) {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue), .connectTimeout(0.05)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        let overdue = expectation(description: "deadline")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            engine.onWrite = { packet, _ in if packet.contains("probe") { overdue.fulfill() } }
+            slow.connect(withPayload: ["token": "old"])
+            // Scheduled after the deadline of the CONNECT, on the same queue.
+            queue.socketAsyncAfter(deadline: .now() + 0.06) { engine.send("probe", withData: []) }
+        }
+        wait(for: [overdue], timeout: 5)
+        return (manager, engine, slow)
+    }
+
     /// An emit on any thread may find the heartbeat expired just as a late ping
     /// renews it. Without a common lock this left about one engine in 200 expired
     /// but open.
@@ -781,6 +956,37 @@ extension SocketReentrancyTest {
 }
 
 extension SocketReentrancyTest {
+    /// The server accepts "old" after the client has given up waiting for it.
+    func testAUserSwitchAfterTheDeadlineReachesOnlyTheNewSession() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnectWait(0), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let review = manager.socket(forNamespace: "/review")
+        let done = expectation(description: "server saw event")
+        queue.sync {
+            root.on("observed") { data, _ in
+                XCTAssertEqual(data.prefix(2).map { "\($0)" }, ["new", "secret-for-new"])
+                done.fulfill()
+            }
+            root.once(clientEvent: .connect) { _, _ in
+                manager.connectTimeout = 0.05
+                review.connect(withPayload: ["token": "old"])
+                review.disconnect()
+                review.connect(withPayload: ["token": "new"])
+                review.emit("private", "secret-for-new")
+                manager.connectTimeout = 20
+            }
+            root.connect()
+        }
+        wait(for: [done], timeout: 10)
+        queue.sync {
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+
     func testJoiningAgainUsesTheNewCredentials() throws {
         let server = try TestServerProcess.start()
         defer { server.stop() }

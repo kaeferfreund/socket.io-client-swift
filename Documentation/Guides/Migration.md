@@ -16,7 +16,11 @@ JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has t
 - With `.retries`, `rawEmitView.emit` and `SocketManager.emitAll` need a finite `.ackTimeout`,
   as `emit` already did. Without one they report `.error` and send nothing.
 - `connect()` right after `disconnect()` on a connected namespace joins again one round trip
-  later, once the server has read that it left.
+  later, once the server has read that it left. A custom engine must call the `completion` of
+  every write, as `SocketEngineSpec` asks; otherwise the join waits for `connectTimeout`.
+- When a namespace is joined with new credentials and the answer to the earlier CONNECT takes
+  longer than `connectTimeout`, a late answer makes the client open a new connection. Set a
+  longer `.connectTimeout` if your server needs more time to authenticate.
 - Options omitted from a new `manager.config` return to their defaults.
 - The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
   if you relied on it.

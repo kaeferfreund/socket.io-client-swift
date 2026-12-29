@@ -24,6 +24,8 @@ update to everyone, because two of the fixed crashes could be triggered by a ser
   connection for the others, and joining again as another user cannot mix up both sessions.
   `disconnect()` followed at once by `connect()` is safe for the others too: the client joins
   again once the server has read that it left.
+- **Switching users.** An answer that arrives after `connectTimeout` can no longer open the
+  session of the previous user. The client opens a new connection instead.
 - **Events and acknowledgements.** An event is acknowledged once and only in the session
   it came from. No caller is left waiting when an emit cannot be encoded, the manager is
   released or a namespace is removed.
@@ -40,9 +42,6 @@ remaining differences to the JavaScript client.
 - A custom engine that is not a `SocketEngine` cannot report when the server has read a
   packet. With one, `disconnect()` followed at once by `connect()` on a connected namespace
   can still end the whole connection. The JavaScript client behaves the same.
-- When the server needs longer than `connectTimeout` to answer a CONNECT, a new one with
-  other credentials is sent anyway. An answer does not say which CONNECT it belongs to, so
-  the first may still open the session of the earlier credentials, as in JavaScript.
 - The sleep handling is covered by clock tests, not by tests on a physical device.
 
 ## Validation

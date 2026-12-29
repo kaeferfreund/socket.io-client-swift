@@ -754,6 +754,8 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
         handleClientEvent(.error, data: [message])
         guard connectGeneration == attempt, connectResolution == resolution else { return }
         abortPendingConnect()
+        // An earlier CONNECT may still wait to be written, or for its answer.
+        (manager as? SocketManager)?.leavePendingJoin(of: nsp)
     }
 
     /// Retires the in-flight CONNECT payload resolution: a provider result

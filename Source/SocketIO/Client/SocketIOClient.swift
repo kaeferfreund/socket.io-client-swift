@@ -1783,7 +1783,7 @@ open class SocketIOClient: NSObject, SocketIOClientSpec {
             (manager as? SocketManager)?.closeIfNoSocketIsActive(after: self)
             didDisconnect(reason: "io server disconnect")
         case .error:
-            (manager as? SocketManager)?.joinWasAnswered(for: nsp)
+            if status != .connected { (manager as? SocketManager)?.joinWasAnswered(for: nsp) }
             guard wantsNamespace || status == .connected else { return }
             // JS-aligned: receipt of CONNECT_ERROR calls `destroy()` before
             // emitting `connect_error`. The server has refused the namespace
@@ -2190,7 +2190,8 @@ public extension SocketIOClient {
         authProvider = provider
         authGeneration &+= 1
         guard resolveAgain, let manager = manager, manager.status == .connected else { return }
-        manager.connectSocket(self, withPayload: connectPayload)
+        let requested = (manager as? SocketManager)?.requestedPayload(for: nsp)
+        manager.connectSocket(self, withPayload: requested ?? connectPayload)
     }
 }
 

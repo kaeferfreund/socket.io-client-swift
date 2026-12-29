@@ -926,6 +926,85 @@ final class SocketReentrancyTest: XCTestCase {
         wait(for: [again], timeout: 5)
     }
 
+    /// A view that is torn down late still holds the socket it has replaced.
+    func testALateDisconnectOfAReplacedSocketDoesNotEndItsSuccessor() {
+        for wasConnected in [false, true] {
+            for removes in [false, true] {
+                let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+                let engine = MockEngine()
+                manager.engine = engine
+                let old = manager.socket(forNamespace: "/slow")
+                queue.sync {
+                    manager.setTestStatus(.connected)
+                    manager.defaultSocket.connect()
+                    old.connect(withPayload: ["token": "old"])
+                }
+                if wasConnected { manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#) }
+                let fresh = queue.sync { () -> SocketIOClient in
+                    manager.disconnectSocket(old)
+                    let fresh = manager.socket(forNamespace: "/slow")
+                    fresh.connect(withPayload: ["token": "new"])
+                    if removes { manager.disconnectSocket(old) } else { old.disconnect() }
+                    return fresh
+                }
+                if !wasConnected { manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#) }
+                queue.sync {}
+                queue.sync {
+                    XCTAssertEqual(engine.sentPackets.last?.0, #"0/slow,{"token":"new"}"#,
+                                   "connected: \(wasConnected), removes: \(removes)")
+                    // Once more while the CONNECT is on its way.
+                    if removes { manager.disconnectSocket(old) } else { old.disconnect() }
+                }
+                manager.parseEngineMessage(#"0/slow,{"sid":"new"}"#)
+                queue.sync {
+                    XCTAssertEqual(fresh.status, .connected, "connected: \(wasConnected), removes: \(removes)")
+                    XCTAssertEqual(engine.sentPackets.filter { $0.0 == "1/slow," }.count, 1)
+                    XCTAssertTrue(manager.nsps["/slow"] === fresh)
+                    old.disconnect()
+                    XCTAssertEqual(fresh.status, .connected)
+                }
+            }
+        }
+    }
+
+    /// The same request was written twice; the server accepted one only.
+    func testARefusalAfterAnAcceptedConnectAlsoEndsTheSessionOnTheServer() {
+        let (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync { slow.connect(withPayload: ["token": "old"]) }
+        manager.parseEngineMessage(#"0/slow,{"sid":"one"}"#)
+        queue.sync { engine.holdsCompletions = true }
+        manager.parseEngineMessage(#"4/slow,{"message":"used"}"#)
+        queue.sync {
+            XCTAssertNotEqual(slow.status, .connected)
+            XCTAssertEqual(engine.sentPackets.filter { $0.0 == "1/slow," }.count, 1)
+            slow.connect(withPayload: ["token": "new"])
+            XCTAssertFalse(engine.sentPackets.contains { $0.0.contains("new") })
+            engine.finishWrites()
+        }
+        queue.sync {}
+        manager.parseEngineMessage(#"0/slow,{"sid":"two"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, [])
+        }
+    }
+
+    func testRemovingAPendingAuthProviderKeepsTheLatestPayload() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.setAuth { _ in }
+            slow.connect(withPayload: ["token": "old"])
+            manager.connectSocket(slow, withPayload: ["token": "new"])
+            slow.clearAuth()
+            XCTAssertEqual(engine.sentPackets.last?.0, #"0/slow,{"token":"new"}"#)
+        }
+    }
+
     func testAListenerCanConnectAgainWhenTheAuthProviderFails() {
         struct Refused: Error {}
         let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])

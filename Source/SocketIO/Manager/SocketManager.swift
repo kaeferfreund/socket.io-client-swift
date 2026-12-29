@@ -689,7 +689,17 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         if isAnswer, let connects = unansweredConnects[packet.nsp] {
             unansweredConnects[packet.nsp]?.count -= 1
             if connects.count == 1 { unansweredConnects.removeValue(forKey: packet.nsp) }
-            if packet.opensSession, nsps[packet.nsp]?.status == .connected { orphanedSessions.insert(packet.nsp) }
+            if nsps[packet.nsp]?.status == .connected {
+                if packet.opensSession {
+                    orphanedSessions.insert(packet.nsp)
+                } else if packet.type == .error {
+                    // The refusal ends the session here, but not on the server.
+                    slowNamespaces.remove(packet.nsp)
+                    endSession(of: packet.nsp)
+                    nsps[packet.nsp]?.handlePacket(packet)
+                    return
+                }
+            }
         }
         guard let pending = pendingJoins[packet.nsp], pending.abandoned else {
             if isAnswer {
@@ -745,6 +755,9 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
             native?.whenServerHasRead { self?.handleQueue.socketAsync(execute: rejoin) }
         }
     }
+
+    /// The explicit payload of the latest request for `nsp`.
+    internal func requestedPayload(for nsp: String) -> [String: Any]? { requestedPayloads[nsp] }
 
     private func effectiveConnectPayload(for socket: SocketIOClient,
                                          explicitPayload payload: [String: Any]?) -> [String: Any]? {
@@ -839,17 +852,23 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
     /// Client namespace cleanup preserves the JS-compatible cache. The active flag
     /// distinguishes explicit client disconnect from a reconnectable namespace timeout.
     internal func disconnectSocket(_ socket: SocketIOClient, removeFromManager: Bool) {
-        if removeFromManager { unsubscribe(socket.nsp) }
-        if removeFromManager, nsps[socket.nsp] === socket {
-            nsps.removeValue(forKey: socket.nsp)
+        let nsp = socket.nsp
+        let successor = nsps[nsp].flatMap { $0 === socket ? nil : $0 }
+        if successor == nil {
+            if removeFromManager {
+                unsubscribe(nsp)
+                nsps.removeValue(forKey: nsp)
+            }
+            requestedPayloads.removeValue(forKey: nsp)
         }
-        requestedPayloads.removeValue(forKey: socket.nsp)
         // Only a namespace the server has confirmed: it treats a DISCONNECT for
         // any other as a protocol violation and closes the whole connection. An
         // unanswered join is left when its answer arrives.
+        // A socket that has been replaced must not end what its successor has
+        // joined or asked for.
         if socket.status == .connected {
-            endSession(of: socket.nsp)
-        } else { leavePendingJoin(of: socket.nsp) }
+            if successor == nil || (successor?.status != .connected && pendingJoins[nsp] == nil) { endSession(of: nsp) }
+        } else if successor == nil { leavePendingJoin(of: nsp) }
 
         socket.didDisconnect(reason: "io client disconnect")
         // Nothing can reach a socket the manager does not know.

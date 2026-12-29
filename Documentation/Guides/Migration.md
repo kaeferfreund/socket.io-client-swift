@@ -4,16 +4,19 @@
 
 ## Updating within 18.x
 
-The version after 18.0.0 changes no declaration, but some behavior now follows the
+18.1.0 changes no declaration, but some behavior now follows the
 JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has the full list:
 
 - Only the first `ack.with(_:)` for an event sends an answer.
 - An `ack.with(_:)` after a reconnect is not sent and is reported as `.error`.
 - `SocketManager.connect()` during a reconnect attempt no longer starts another one.
+- The `.disconnect` events of `SocketManager.disconnect()` arrive before that call returns.
 - Handlers of `on(clientEvent: .ping)` and other client events no longer run for server
   events with the same name.
 - With `.retries`, `rawEmitView.emit` and `SocketManager.emitAll` need a finite `.ackTimeout`,
   as `emit` already did. Without one they report `.error` and send nothing.
+- `connect()` right after `disconnect()` on a connected namespace joins again one round trip
+  later, once the server has read that it left.
 - Options omitted from a new `manager.config` return to their defaults.
 - The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
   if you relied on it.

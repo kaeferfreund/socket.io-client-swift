@@ -967,6 +967,24 @@ final class SocketReentrancyTest: XCTestCase {
         }
     }
 
+    /// The successor exists already, but has not asked to join yet.
+    func testDisconnectingAReplacedSocketStillWithdrawsItsOwnJoin() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let old = manager.socket(forNamespace: "/slow")
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            old.connect(withPayload: ["token": "old"])
+            manager.removeSocket(old)
+            _ = manager.socket(forNamespace: "/slow")
+            old.disconnect()
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        queue.sync { XCTAssertEqual(engine.sentPackets.last?.0, "1/slow,") }
+    }
+
     /// The same request was written twice; the server accepted one only.
     func testARefusalAfterAnAcceptedConnectAlsoEndsTheSessionOnTheServer() {
         let (manager, engine, slow) = makeOverdueNamespace()

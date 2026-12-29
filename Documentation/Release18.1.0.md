@@ -55,5 +55,5 @@ remaining differences to the JavaScript client.
   - protocol proofs, parser parity and pinned upstream client suites;
   - documentation checks and repository hygiene.
 - `swift package diagnose-api-breaking-changes` reports no breaking change against 18.0.0.
-- Before release, the changes went through two rounds of multi-model review by Opus, Codex,
+- Before release, the changes went through several rounds of multi-model review by Opus, Codex,
   Gemini, Muse and GLM, with Opus adjudicating the findings.

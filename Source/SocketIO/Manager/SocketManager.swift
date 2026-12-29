@@ -868,7 +868,7 @@ open class SocketManager: NSObject, SocketManagerSpec, SocketParsable, SocketDat
         // joined or asked for.
         if socket.status == .connected {
             if successor == nil || (successor?.status != .connected && pendingJoins[nsp] == nil) { endSession(of: nsp) }
-        } else if successor == nil { leavePendingJoin(of: nsp) }
+        } else if successor?.shouldJoinOnOpen != true { leavePendingJoin(of: nsp) }
 
         socket.didDisconnect(reason: "io client disconnect")
         // Nothing can reach a socket the manager does not know.

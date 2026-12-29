@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # The fixture servers stay on the Socket.IO release the tests were written for:
+  # no version-update PRs. Security updates follow the repository's Dependabot setting.
+  - package-ecosystem: npm
+    directory: /Tests/TestSocketIO/E2E/Fixtures
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0

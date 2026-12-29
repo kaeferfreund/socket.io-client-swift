@@ -17,10 +17,12 @@ JavaScript client. Check these points; the [changelog](../../CHANGELOG.md) has t
   as `emit` already did. Without one they report `.error` and send nothing.
 - `connect()` right after `disconnect()` on a connected namespace joins again one round trip
   later, once the server has read that it left. A custom engine must call the `completion` of
-  every write, as `SocketEngineSpec` asks; otherwise the join waits for `connectTimeout`.
+  every write, as `SocketEngineSpec` asks; otherwise the join waits for `connectTimeout`, and
+  with a subclass of `SocketEngine` for the next connection.
 - When a namespace is joined with new credentials and the answer to the earlier CONNECT takes
-  longer than `connectTimeout`, a late answer makes the client open a new connection. Set a
-  longer `.connectTimeout` if your server needs more time to authenticate.
+  longer than `connectTimeout`, a late answer makes the client open a new connection once. Set
+  a longer `.connectTimeout` if your server needs more time to authenticate (with `.infinity`,
+  namespaces use 20 seconds), and give `connect(timeoutAfter:)` at least as much.
 - Options omitted from a new `manager.config` return to their defaults.
 - The outgoing WebSocket queue has no default limit. Set one with `.webSocketOptions(...)`
   if you relied on it.

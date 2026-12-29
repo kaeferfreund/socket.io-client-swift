@@ -118,8 +118,10 @@ changelog). Where this client still differs on purpose:
   at once, which can end the connection or join with the earlier credentials.
 - After that time an answer may belong to either CONNECT. The client uses none of them
   and opens a new connection for all namespaces, on which it sends only the latest
-  CONNECT. JS uses the first answer. Set a longer `connectTimeout` for a server that
-  needs more time to authenticate.
+  CONNECT. JS uses the first answer. After that the namespace waits for its answers
+  without a limit until one is used, so this does not repeat. Set a longer
+  `connectTimeout` for a server that needs more time to authenticate; with
+  `.infinity` namespaces use 20 seconds.
 - A CONNECT waits until the server has read the DISCONNECT of the same namespace: over
   WebSocket for the pong to a ping, over polling for the next request. With a custom
   engine it waits for the write only. Without a pong it follows after `connectTimeout`

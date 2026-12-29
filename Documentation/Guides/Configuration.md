@@ -79,7 +79,7 @@ Frequently used options:
 | .path(String) | Socket.IO HTTP endpoint |
 | .connectParams(...) | Connection query parameters |
 | .extraHeaders(...) | Additional HTTP headers |
-| .connectTimeout(Double) | Engine.IO handshake timeout |
+| .connectTimeout(Double) | Engine.IO handshake timeout; also how long the next CONNECT of a namespace waits for the answer to the last one (20 seconds with `.infinity`) |
 | .requestTimeout(Double) | Per-polling-request idle and total timeout, in seconds (17.0.1+) |
 | .clientCertificate(URLCredential) | Client identity for mutual TLS (17.0.1+) |
 | .reconnects(Bool) | Enable/disable automatic reconnect |

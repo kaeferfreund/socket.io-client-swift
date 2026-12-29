@@ -761,8 +761,90 @@ final class SocketReentrancyTest: XCTestCase {
         manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
         queue.sync {
             XCTAssertNotEqual(slow.status, .connected)
+            XCTAssertFalse(engine.sentPackets.contains { $0.0 == "1/slow," })
+        }
+        // The server is told once, when it owes no further answer.
+        manager.parseEngineMessage(#"4/slow,{"message":"refused"}"#)
+        queue.sync {}
+        queue.sync {
+            XCTAssertEqual(engine.sentPackets.filter { $0.0 == "1/slow," }.count, 1)
+            slow.connect(withPayload: ["token": "third"])
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"third"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
             XCTAssertEqual(engine.disconnectReasons, [])
         }
+
+        // Both refused: nothing is open on the server and nothing uncertain left.
+        (manager, engine, slow) = makeOverdueNamespace()
+        queue.sync {
+            slow.connect(withPayload: ["token": "new"])
+            slow.disconnect()
+        }
+        for _ in 0..<2 { manager.parseEngineMessage(#"4/slow,{"message":"refused"}"#) }
+        queue.sync { slow.connect(withPayload: ["token": "third"]) }
+        manager.parseEngineMessage(#"0/slow,{"sid":"third"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            XCTAssertEqual(engine.disconnectReasons, [])
+            XCTAssertFalse(engine.sentPackets.contains { $0.0 == "1/slow," })
+        }
+    }
+
+    /// `setAuth(new); connect(); emit()` while the earlier CONNECT is unanswered.
+    func testAnAnswerThatOvertakesTheAuthProviderIsNotUsed() {
+        let manager = SocketManager(socketURL: url, config: [.handleQueue(queue)])
+        let engine = MockEngine()
+        manager.engine = engine
+        let slow = manager.socket(forNamespace: "/slow")
+        var resolve: (([String: Any]?) -> Void)?
+        queue.sync {
+            manager.setTestStatus(.connected)
+            manager.defaultSocket.connect()
+            slow.connect(withPayload: ["token": "old"])
+            engine.sentPackets.removeAll()
+            slow.setAuth { resolve = $0 }
+            slow.connect()
+            slow.emit("private")
+        }
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        queue.sync {
+            XCTAssertNotEqual(slow.status, .connected)
+            resolve?(["token": "new"])
+        }
+        queue.sync {}
+        queue.sync { XCTAssertEqual(engine.sentPackets.map { $0.0 }, ["1/slow,", #"0/slow,{"token":"new"}"#]) }
+        manager.parseEngineMessage(#"0/slow,{"sid":"new"}"#)
+        queue.sync {
+            XCTAssertEqual(slow.status, .connected)
+            XCTAssertEqual(engine.sentPackets.last?.0, #"2/slow,["private"]"#)
+        }
+    }
+
+    func testAManagerWithItsOwnConnectReceivesAgainAfterALateAnswer() {
+        let manager = OwnEngineManager(socketURL: url, config: [.handleQueue(queue), .reconnectWait(0), .connectTimeout(0.05)])
+        let slow = manager.socket(forNamespace: "/slow")
+        let written = expectation(description: "second CONNECT")
+        queue.sync {
+            manager.defaultSocket.connect()
+            slow.connect(withPayload: ["token": "old"])
+        }
+        queue.sync {}
+        queue.sync {
+            (manager.engine as? MockEngine)?.onWrite = { packet, _ in if packet.contains("new") { written.fulfill() } }
+            slow.connect(withPayload: ["token": "new"])
+        }
+        wait(for: [written], timeout: 5)
+        manager.parseEngineMessage(#"0/slow,{"sid":"old"}"#)
+        let rejoined = expectation(description: "joined again")
+        queue.sync {
+            (manager.engine as? MockEngine)?.onWrite = { packet, _ in if packet.contains("new") { rejoined.fulfill() } }
+        }
+        manager.engineDidClose(reason: "transport error")
+        wait(for: [rejoined], timeout: 5)
+        manager.parseEngineMessage(#"0/slow,{"sid":"new"}"#)
+        queue.sync { XCTAssertEqual(slow.status, .connected) }
     }
 
     /// The CONNECT with the token "old" has waited longer than `connectTimeout`.
@@ -956,6 +1038,39 @@ extension SocketReentrancyTest {
 }
 
 extension SocketReentrancyTest {
+    /// The server always takes longer than the app waits, which retries with a
+    /// fresh token each time. The other namespaces must not pay for that again and
+    /// again: at most one new connection.
+    func testRetriesWithFreshTokensDoNotKeepReconnecting() throws {
+        let server = try TestServerProcess.start()
+        defer { server.stop() }
+        let manager = SocketManager(socketURL: URL(string: "http://127.0.0.1:\(server.port)")!,
+                                    config: [.handleQueue(queue), .reconnectWait(0), .forceWebsockets(true)])
+        let root = manager.defaultSocket
+        let review = manager.socket(forNamespace: "/review")
+        let connected = expectation(description: "connected once the app has more patience")
+        var attempts = 0, drops = 0
+        func attempt() {
+            attempts += 1
+            review.connect(withPayload: ["token": "fresh \(attempts)"], timeoutAfter: attempts < 8 ? 0.5 : 5) { attempt() }
+        }
+        queue.sync {
+            root.on(clientEvent: .disconnect) { _, _ in drops += 1 }
+            root.once(clientEvent: .connect) { _, _ in
+                manager.connectTimeout = 0.4
+                attempt()
+            }
+            review.on(clientEvent: .connect) { _, _ in connected.fulfill() }
+            root.connect()
+        }
+        wait(for: [connected], timeout: 20)
+        queue.sync {
+            XCTAssertLessThanOrEqual(drops, 1, "after \(attempts) attempts")
+            root.removeAllHandlers()
+            manager.disconnect()
+        }
+    }
+
     /// The server accepts "old" after the client has given up waiting for it.
     func testAUserSwitchAfterTheDeadlineReachesOnlyTheNewSession() throws {
         let server = try TestServerProcess.start()

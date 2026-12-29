@@ -39,9 +39,8 @@ Socket.IO release. Its counterpart for Android and the JVM is
 [kaeferfreund/socket.io-client-kotlin](https://github.com/kaeferfreund/socket.io-client-kotlin):
 same reference, same test method, same fixtures wherever possible.
 
-Both clients are currently versioned separately, so their numbers differ: Swift 18.0 and
-Kotlin 17.2 apply the same redirect and cookie rules. From the next major release on, both
-clients will carry the same version number.
+Both clients carry the same version number since 18.0.0. Before that the numbers
+differed: Swift 18.0 and Kotlin 17.2 apply the same redirect and cookie rules.
 
 ## Why this fork?
 
